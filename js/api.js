@@ -39,9 +39,11 @@ globalThis.api = {
   emit(type,payload={}) { /* Explicitly notify Codex of meaningful actions, e.g. api.emit('button',{id:'save'}). Raw input never wakes it. */ __emit(JSON.stringify({type,payload})); },
   save(state=api.state) { /* Persist serializable state to .local/state.json. Also updates api.state. */ api.state=state; files.writeText('.local/state.json',JSON.stringify(state)); },
   fetch(url) { /* Blocking native HTTP GET (20s timeout), returns ArrayBuffer. Use Codex terminal for longer downloads/data preparation. */ return __fetch(String(url)); },
+  readConsole(options={}) { /* Read virtual console history without draining it. {after_id:0,limit:100} returns {entries:[{id,timestamp,level,message,message_truncated}],next_id,latest_id,oldest_id,history_truncated}. Retains 256 entries across renderer replacements. Errors do not wake the model. */ return unwrap(__readConsole(JSON.stringify(options))); },
   help(path='api') { /* Return source-attached docs. api.help('gpu.submit'), api.help('files'), function.toString(). Read js/api.js for the complete contract. */ let obj=path==='api'?api:path.replace(/^api\./,'').split('.').reduce((o,k)=>o?.[k],api); if(obj===undefined)throw Error('Unknown API path: '+path); return typeof obj==='function'?obj.toString():Object.entries(obj).map(([k,v])=>typeof v==='function'?v.toString():k+': '+(typeof v==='object'?'object':v)).join('\n\n'); },
 };
-globalThis.console = {log:(...args)=>__log(args.map(x=>typeof x==='string'?x:JSON.stringify(x)).join(' ')),warn:(...args)=>console.log(...args),error:(...args)=>console.log(...args)};
+const formatLogArg = x => { if(typeof x==='string')return x; if(x instanceof Error)return String(x)+(x.stack?'\n'+x.stack:''); try{return JSON.stringify(x)??String(x);}catch{return String(x);} };
+globalThis.console = Object.fromEntries(['log','info','debug','warn','error'].map(level=>[level,(...args)=>__log(level,args.map(formatLogArg).join(' '))]));
 let lastTime=0;
 globalThis.__frame = t => { const delta=lastTime?Math.min(t-lastTime,0.1):0; lastTime=t; return frameHandler?.({time:t,delta,width:api.width,height:api.height}); };
 globalThis.__event = text => { const e=JSON.parse(text); if(e.type==='resize'){api.width=e.width;api.height=e.height;} return eventHandler?.(e); };

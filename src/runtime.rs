@@ -1,4 +1,7 @@
-use crate::gpu::{Gpu, Target};
+use crate::{
+    console::Console,
+    gpu::{Gpu, Target},
+};
 use anyhow::{anyhow, Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 use rquickjs::{
@@ -11,7 +14,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +27,40 @@ pub enum Notice {
     Log(String),
     Action(Value),
     Error(String),
+}
+/// Shared across renderer replacements so failed candidates leave diagnostic history.
+#[derive(Clone)]
+pub struct Output {
+    notice: Sender<Notice>,
+    console: Arc<Mutex<Console>>,
+}
+impl From<Sender<Notice>> for Output {
+    fn from(notice: Sender<Notice>) -> Self {
+        Self {
+            notice,
+            console: Arc::new(Mutex::new(Console::default())),
+        }
+    }
+}
+impl Output {
+    fn send(&self, notice: Notice) {
+        if let Notice::Error(message) = &notice {
+            self.console.lock().unwrap().record("error", message);
+        }
+        let _ = self.notice.send(notice);
+    }
+    fn log(&self, level: &str, message: &str) {
+        self.console.lock().unwrap().record(level, message);
+        let _ = self
+            .notice
+            .send(Notice::Log(format!("[{level}] {message}")));
+    }
+    fn read_console(&self, args: &Value) -> Value {
+        self.console.lock().unwrap().read(
+            args["after_id"].as_u64().unwrap_or(0),
+            args["limit"].as_u64().unwrap_or(100).min(256) as usize,
+        )
+    }
 }
 #[derive(Clone)]
 pub struct Client {
@@ -115,7 +152,8 @@ pub struct Engine {
     events_running: bool,
 }
 impl Engine {
-    pub fn new(gpu: Gpu, source: &str, notice: Sender<Notice>) -> Result<Self> {
+    pub fn new(gpu: Gpu, source: &str, notice: impl Into<Output>) -> Result<Self> {
+        let notice = notice.into();
         let rt = Runtime::new().map_err(|e| anyhow!("{e}"))?;
         rt.set_memory_limit(256 * 1024 * 1024);
         rt.set_max_stack_size(1024 * 1024);
@@ -145,8 +183,9 @@ impl Engine {
                     _=>Err(anyhow!("Unknown file operation")),
                 }
             })()))?)?;
-            let n=notice.clone();globals.set("__emit",Function::new(ctx.clone(),move|s:String|{if let Ok(v)=serde_json::from_str(&s){let _=n.send(Notice::Action(v));}})?)?;
-            globals.set("__log",Function::new(ctx.clone(),move|s:String|{let _=notice.send(Notice::Log(s));})?)?;
+            let n=notice.clone();globals.set("__emit",Function::new(ctx.clone(),move|s:String|{if let Ok(v)=serde_json::from_str(&s){n.send(Notice::Action(v));}})?)?;
+            let n=notice.clone();globals.set("__readConsole",Function::new(ctx.clone(),move|args:String|{envelope(serde_json::from_str(&args).map(|args|n.read_console(&args)).map_err(Into::into))})?)?;
+            globals.set("__log",Function::new(ctx.clone(),move|level:String,s:String|{notice.log(&level,&s);})?)?;
             globals.set("__width",gpu.borrow().target.width)?;globals.set("__height",gpu.borrow().target.height)?;
             globals.set("__initialState",std::fs::read_to_string(".local/state.json").ok().filter(|s|serde_json::from_str::<Value>(s).is_ok()).unwrap_or("{}".into()))?;
             ctx.eval::<(),_>(format!("globalThis.__font_meta={};",include_str!("../assets/font.json")))?;
@@ -212,6 +251,7 @@ impl Engine {
 }
 
 pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -> Client {
+    let notice = Output::from(notice);
     let (tx, rx) = crossbeam_channel::unbounded::<Request>();
     std::thread::spawn(move || {
         let source =
@@ -223,7 +263,7 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
         ) {
             Ok(e) => e,
             Err(e) => {
-                let _ = notice.send(Notice::Error(format!("Saved renderer: {e}")));
+                notice.send(Notice::Error(format!("Saved renderer: {e}")));
                 match Engine::new(
                     Gpu::new(device.clone(), queue.clone(), 960, 640),
                     DEFAULT,
@@ -231,13 +271,13 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                 ) {
                     Ok(e) => e,
                     Err(e) => {
-                        let _ = notice.send(Notice::Error(e.to_string()));
+                        notice.send(Notice::Error(e.to_string()));
                         return;
                     }
                 }
             }
         };
-        let _ = notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+        notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
         let start = Instant::now();
         let mut events = Vec::<Value>::new();
         loop {
@@ -272,7 +312,7 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                             )?;
                             write_file(".local/renderer.js", source.as_bytes())?;
                             engine = candidate;
-                            let _ = notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+                            notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
                             Ok(json!({"installed":true,"width":w,"height":h}))
                         }
                         "evaluate_js" => engine.eval(
@@ -286,6 +326,7 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                             json!({"width":engine.gpu.borrow().target.width,"height":engine.gpu.borrow().target.height,"running":engine.running,"eventsRunning":engine.events_running,"state":engine.eval("api.state",500).unwrap_or(Value::Null),"source":engine.source,"events":events,"apiSource":"js/api.js","backend":"native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically"}),
                         ),
                         "read_events" => Ok(json!(std::mem::take(&mut events))),
+                        "read_console" => Ok(notice.read_console(&request.args)),
                         "capture_screen" => {
                             let path = request.args["path"].as_str().unwrap_or(".local/canvas.png");
                             write_file(path, &engine.snapshot()?)?;
@@ -297,8 +338,7 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                                 let w = event["width"].as_u64().unwrap_or(1) as u32;
                                 let h = event["height"].as_u64().unwrap_or(1) as u32;
                                 engine.gpu.borrow_mut().resize(w, h);
-                                let _ =
-                                    notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+                                notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
                             }
                             events.push(event.clone());
                             if events.len() > 128 {
@@ -308,7 +348,7 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                             if engine.events_running {
                                 if let Err(error) = engine.event(event) {
                                     engine.events_running = false;
-                                    let _ = notice.send(Notice::Error(format!(
+                                    notice.send(Notice::Error(format!(
                                         "Input handler paused: {error}"
                                     )));
                                 }
@@ -334,14 +374,19 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                 })();
                 let answer = match result {
                     Ok(v) => json!({"ok":true,"result":v}),
-                    Err(e) => json!({"ok":false,"error":e.to_string()}),
+                    Err(e) => {
+                        if ["install_renderer", "evaluate_js"].contains(&request.op.as_str()) {
+                            notice.send(Notice::Error(format!("{} failed: {e}", request.op)));
+                        }
+                        json!({"ok":false,"error":e.to_string()})
+                    }
                 };
                 let _ = request.reply.send(answer);
             }
             if engine.running {
                 if let Err(e) = engine.frame(start.elapsed().as_secs_f64()) {
                     engine.running = false;
-                    let _ = notice.send(Notice::Error(format!("Renderer paused: {e}")));
+                    notice.send(Notice::Error(format!("Renderer paused: {e}")));
                 }
             }
             std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
@@ -462,6 +507,76 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
         assert_eq!(reply["result"]["eventsRunning"], false);
+        client.request("evaluate_js",json!({"code":"console.log('console-test-log');console.warn('console-test-warn');console.error('console-test-error');console.error(Error('console-error-object'));throw Error('console-test-throw')"})).recv_timeout(Duration::from_secs(2)).unwrap();
+        let console = client
+            .request("read_console", json!({}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()["result"]
+            .clone();
+        let entries = console["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e["level"] == "log" && e["message"] == "console-test-log"));
+        assert!(entries
+            .iter()
+            .any(|e| e["level"] == "warn" && e["message"] == "console-test-warn"));
+        for message in [
+            "install_renderer failed",
+            "Input handler paused",
+            "console-test-error",
+            "console-test-throw",
+            "console-error-object",
+        ] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["level"] == "error"
+                        && e["message"].as_str().unwrap().contains(message)),
+                "Missing console error: {message}"
+            );
+        }
+        assert_eq!(
+            client
+                .request("read_console", json!({}))
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()["result"],
+            console
+        );
+        let cursor = console["next_id"].as_u64().unwrap();
+        client
+            .request(
+                "evaluate_js",
+                json!({"code":"api.onFrame(()=>{throw Error('console-test-frame')})"}),
+            )
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Notice::Error(message) if message.contains("Renderer paused") => break,
+                Notice::Action(_) => panic!("Errors must not wake the agent"),
+                _ => {}
+            }
+        }
+        let console = client
+            .request("read_console", json!({"after_id":cursor}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(console["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"]
+                .as_str()
+                .unwrap()
+                .contains("console-test-frame")));
+        let from_js = client
+            .request(
+                "evaluate_js",
+                json!({"code":"return api.readConsole({after_id:0,limit:1})"}),
+            )
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(from_js["result"]["entries"][0], entries[0]);
         client
             .request("shutdown", json!({}))
             .recv_timeout(Duration::from_secs(2))

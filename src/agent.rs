@@ -91,11 +91,12 @@ fn tools() -> Value {
       {"name":"install_renderer","description":"Install JavaScript in the native GPU runtime. Read js/api.js and examples first. Failed setup/first frame preserves the current renderer.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}},
       {"name":"evaluate_js","description":"Evaluate async JavaScript in the current runtime; use return for results. Inspect api.help('gpu.submit') or function.toString().","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}},
       {"name":"get_runtime","description":"Inspect native runtime status, installed source and recent input events.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+      {"name":"read_console","description":"Read virtual console logs and script/GPU errors without draining history. After installing or changing code, check this console and fix new errors before finishing.","inputSchema":{"type":"object","properties":{"after_id":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false}},
       {"name":"read_events","description":"Read and drain recent raw local input events. These events do not automatically wake the agent.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
     ])
 }
 fn instructions() -> String {
-    format!("You control Field, an experimental native GPU desktop. You have full computer/network access through your normal tools. Render and interact using install_renderer/evaluate_js. Before your first renderer, read {}/js/api.js and the examples in that source folder (examples/sdf.js demonstrates the bundled SDF font). The API is a small native WebGPU-style subset, not browser WebGPU: no DOM, Canvas2D, WebGL, or browser globals. api.help(path) and function.toString() expose source documentation. Keep meaningful interaction local via api.onEvent; only explicit api.emit(type,payload) wakes you. No screenshots are supplied automatically. Use terminal/Python to prepare files, then api.files to upload bytes/images to GPU. The host owns the bottom prompt bar. Preserve the user’s workspace and renderer state when appropriate. Answer concisely and make interfaces directly on the canvas.",env!("CARGO_MANIFEST_DIR"))
+    format!("You control Field, an experimental native GPU desktop. You have full computer/network access through your normal tools. Render and interact using install_renderer/evaluate_js. Before your first renderer, read {}/js/api.js and the examples in that source folder (examples/sdf.js demonstrates the bundled SDF font). The API is a small native WebGPU-style subset, not browser WebGPU: no DOM, Canvas2D, WebGL, or browser globals. api.help(path) and function.toString() expose source documentation. Keep meaningful interaction local via api.onEvent; only explicit api.emit(type,payload) wakes you. After installing or changing a renderer, check read_console for script/GPU errors and fix new errors before finishing. The virtual console also holds console.log/warn/error output; use after_id to read incrementally. Errors are recorded without automatically waking you. No screenshots are supplied automatically. Use terminal/Python to prepare files, then api.files to upload bytes/images to GPU. The host owns the bottom prompt bar. Preserve the user’s workspace and renderer state when appropriate. Answer concisely and make interfaces directly on the canvas.",env!("CARGO_MANIFEST_DIR"))
 }
 struct Actor {
     server: Option<Server>,
@@ -261,6 +262,7 @@ impl Actor {
                             "evaluate_js",
                             "get_runtime",
                             "read_events",
+                            "read_console",
                         ]
                         .contains(&name)
                     {

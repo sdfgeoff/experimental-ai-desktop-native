@@ -113,7 +113,10 @@ impl App {
                     ));
                 }
                 Notice::Log(s) => self.log(s),
-                Notice::Error(s) => self.error = s,
+                Notice::Error(s) => {
+                    self.log(format!("[error] {s}"));
+                    self.error = s;
+                }
                 Notice::Action(v) => {
                     self.log(format!("emit: {v}"));
                     let _ = self.agent.tx.send(CommandIn::Semantic(v));

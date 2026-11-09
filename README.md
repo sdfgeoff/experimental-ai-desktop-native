@@ -40,6 +40,10 @@ api.onEvent(event => {
 });
 ```
 
+The virtual console records `console.log/info/debug/warn/error`, script exceptions (including available stack traces), GPU validation errors, and setup/evaluation/frame/input failures. The model has a `read_console` tool, and scripts can call `api.readConsole({after_id:0,limit:100})`. Entries have monotonic IDs, timestamps, levels, and messages. Reads do not drain history; pass the returned `next_id` as `after_id` to continue. It retains the most recent 256 entries across renderer replacements, with messages capped at 8192 characters and explicit truncation flags. History is in memory for this application run. The inspector shows logs and runtime failures too.
+
+The agent is instructed to check the console after renderer changes and fix new errors before finishing. Errors do not start agent turns automatically; there is no duplicate suppression. A failing frame/input callback is still paused by the existing recovery mechanism.
+
 Raw pointer, wheel, keyboard, text, and resize events go to the local handler. Only `api.emit()` wakes Codex. Explicit notifications arriving during a turn are batched for the next turn; prompt-bar followups steer immediately. Coordinates and frame dimensions are physical canvas pixels; time and delta are seconds. Keyboard `key` and `code` use egui names, not DOM key names. There is one frame handler and one event handler per installation.
 
 [`examples/dots.js`](examples/dots.js) shows shader rendering and uniform uploads. [`examples/sdf.js`](examples/sdf.js) shows GPU text, local hit testing, state, and explicit action emission.
@@ -85,4 +89,4 @@ cargo test --locked
 
 Tests require a GPU adapter. They check compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
-`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example, evaluates the native API, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.
+`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.

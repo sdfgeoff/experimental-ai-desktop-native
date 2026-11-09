@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod console;
 mod gpu;
 mod runtime;
 use anyhow::{Context, Result};
@@ -66,7 +67,7 @@ fn agent_smoke() -> Result<()> {
     let runtime = runtime::spawn(gpu.device, gpu.queue, tx);
     let (tx, events) = crossbeam_channel::unbounded();
     let agent = agent::spawn(runtime.clone(), tx);
-    agent.tx.send(agent::CommandIn::Submit("This is an integration smoke test. Read examples/dots.js and use install_renderer to install that exact code. Then use evaluate_js to return {answer:6*7,fontBytes:api.font.pixels.length,docs:api.help('gpu.submit').includes('Batched encoder')}. Finally reply NATIVE_SMOKE_OK plus the returned values. Do not change source files.".into()))?;
+    agent.tx.send(agent::CommandIn::Submit("This is an integration smoke test. Read examples/dots.js and use install_renderer to install that exact code. Then use evaluate_js to return {answer:6*7,fontBytes:api.font.pixels.length,docs:api.help('gpu.submit').includes('Batched encoder')}. Then use evaluate_js to console.warn('NATIVE_CONSOLE_SMOKE') and read_console to verify that warning is recorded. Finally reply NATIVE_SMOKE_OK CONSOLE_OK plus the returned values. Do not change source files.".into()))?;
     let start = Instant::now();
     let mut busy = false;
     let mut steered = false;
@@ -86,7 +87,9 @@ fn agent_smoke() -> Result<()> {
                         }
                         if busy && !active {
                             anyhow::ensure!(
-                                text.contains("NATIVE_SMOKE_OK") && text.contains("STEER_OK"),
+                                text.contains("NATIVE_SMOKE_OK")
+                                    && text.contains("STEER_OK")
+                                    && text.contains("CONSOLE_OK"),
                                 "Agent did not return smoke marker: {text}"
                             );
                             println!();
