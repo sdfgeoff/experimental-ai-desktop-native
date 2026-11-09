@@ -5,6 +5,8 @@ use field_native::runtime::{self, HostCommand, Notice};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, time::Duration};
 
+const BACKGROUND: Color32 = Color32::from_rgb(15, 21, 18);
+
 pub struct App {
     runtime: runtime::Client,
     agent: agent::Client,
@@ -40,7 +42,7 @@ impl App {
         let agent = agent::spawn(runtime.clone(), tx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals.panel_fill = Color32::from_rgb(15, 21, 18);
+        style.visuals.panel_fill = BACKGROUND;
         style.visuals.window_fill = Color32::from_rgb(20, 27, 23);
         style.spacing.item_spacing = egui::vec2(10., 8.);
         cc.egui_ctx.set_style(style);
@@ -119,7 +121,7 @@ impl App {
                     }
                     self.texture = Some(renderer.register_native_texture(
                         &self.render.device,
-                        &target.view,
+                        &target.display_view,
                         wgpu::FilterMode::Linear,
                     ));
                 }
@@ -261,11 +263,7 @@ impl eframe::App for App {
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(16));
         egui::TopBottomPanel::bottom("prompt")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 21, 18))
-                    .inner_margin(12.),
-            )
+            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(12.))
             .show(ctx, |ui| {
                 if !self.error.is_empty() {
                     ui.horizontal(|ui| {
@@ -305,7 +303,7 @@ impl eframe::App for App {
                 }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(BACKGROUND))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let scale = ctx.pixels_per_point();
@@ -495,5 +493,86 @@ mod tests {
             vec![key(egui::Modifiers::NONE)],
             false
         ));
+    }
+    #[test]
+    fn native_canvas_and_host_background_match_after_egui_presentation() {
+        use field_native::gpu::{Gpu, Target, FORMAT};
+        let mut gpu = Gpu::headless(128, 64).unwrap();
+        let rgba = BACKGROUND.to_array();
+        gpu.call("submit",json!({"commands":[{"op":"render","attachment":{"view":0,"clearValue":[rgba[0] as f64/255.,rgba[1] as f64/255.,rgba[2] as f64/255.,1]},"commands":[]}]})).unwrap();
+        let canvas = gpu.target.clone();
+        gpu.target = Target::new(&gpu.device, 128, 64);
+        let mut renderer = eframe::egui_wgpu::Renderer::new(&gpu.device, FORMAT, None, 1, false);
+        let texture = renderer.register_native_texture(
+            &gpu.device,
+            &canvas.display_view,
+            wgpu::FilterMode::Linear,
+        );
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(128., 64.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(64., 64.)),
+                    0.,
+                    BACKGROUND,
+                );
+                painter.image(
+                    texture,
+                    egui::Rect::from_min_max(egui::pos2(64., 0.), egui::pos2(128., 64.)),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            },
+        );
+        for (id, delta) in &output.textures_delta.set {
+            renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let screen = eframe::egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [128, 64],
+            pixels_per_point: 1.,
+        };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let callbacks =
+            renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &gpu.target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            renderer.render(&mut pass, &jobs, &screen);
+        }
+        gpu.queue
+            .submit(callbacks.into_iter().chain([encoder.finish()]));
+        let image = image::load_from_memory(&gpu.snapshot().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(
+            image.get_pixel(32, 32).0,
+            rgba,
+            "Host color should be unchanged"
+        );
+        assert_eq!(
+            image.get_pixel(96, 32).0,
+            rgba,
+            "Canvas must match the host after presentation"
+        );
     }
 }

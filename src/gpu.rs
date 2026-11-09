@@ -6,6 +6,8 @@ pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub struct Target {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    /// egui expects an sRGB texture view; renderers still draw to the unorm view.
+    pub display_view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
 }
@@ -27,12 +29,17 @@ impl Target {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
         });
         let view = texture.create_view(&Default::default());
+        let display_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        });
         Arc::new(Self {
             texture,
             view,
+            display_view,
             width,
             height,
         })

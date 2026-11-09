@@ -31,8 +31,10 @@ struct Dot { @builtin(position) position:vec4f, @location(0) color:vec4f, @locat
 `});
 const uniform=api.gpu.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
 const pipeline=api.gpu.createRenderPipeline({vertex:{module},fragment:{module,targets:[{format:'rgba8unorm',blend:true}]}});
+// Match the host prompt bar: #0f1512. Canvas colors are displayed as sRGB.
+const background=[15/255,21/255,18/255,1];
 const group=api.gpu.createBindGroup({layout:api.gpu.getBindGroupLayout(pipeline),entries:[{binding:0,resource:{kind:'buffer',id:uniform}}]});
 api.onFrame(({time,width,height})=>{
   api.gpu.writeBuffer(uniform,new Float32Array([width,height,time,0]));
-  api.gpu.submit([{op:'render',attachment:{view:0,clearValue:[0.063,0.082,0.071,1]},commands:[{op:'pipeline',id:pipeline},{op:'group',index:0,id:group},{op:'draw',count:6,instances:550}]}]);
+  api.gpu.submit([{op:'render',attachment:{view:0,clearValue:background},commands:[{op:'pipeline',id:pipeline},{op:'group',index:0,id:group},{op:'draw',count:6,instances:550}]}]);
 });
