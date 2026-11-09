@@ -51,9 +51,12 @@ impl Output {
     }
     fn log(&self, level: &str, message: &str) {
         self.console.lock().unwrap().record(level, message);
-        let _ = self
-            .notice
-            .send(Notice::Log(format!("[{level}] {message}")));
+        let notice = if level == "error" {
+            Notice::Error(message.into())
+        } else {
+            Notice::Log(format!("[{level}] {message}"))
+        };
+        let _ = self.notice.send(notice);
     }
     fn read_console(&self, args: &Value) -> Value {
         self.console.lock().unwrap().read(
@@ -402,6 +405,23 @@ mod tests {
     fn engine(source: &str) -> Engine {
         let (tx, _) = crossbeam_channel::unbounded();
         Engine::new(Gpu::headless(320, 240).unwrap(), source, tx).unwrap()
+    }
+    #[test]
+    fn console_error_records_once_and_notifies_host() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let output = Output::from(tx);
+        output.log("error", "script problem");
+        assert!(matches!(rx.recv().unwrap(),Notice::Error(message) if message=="script problem"));
+        assert_eq!(
+            output.read_console(&json!({}))["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(rx.try_recv().is_err());
+        output.log("warn", "warning");
+        assert!(matches!(rx.recv().unwrap(), Notice::Log(_)));
     }
     #[test]
     fn gpu_compute_binary_files_and_error_recovery() {

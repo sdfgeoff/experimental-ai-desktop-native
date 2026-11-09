@@ -11,6 +11,7 @@ use std::{
 pub enum CommandIn {
     Submit(String),
     Semantic(Value),
+    ConsoleError,
     New,
     Stop,
     Shutdown,
@@ -96,7 +97,7 @@ fn tools() -> Value {
     ])
 }
 fn instructions() -> String {
-    format!("You control Field, an experimental native GPU desktop. You have full computer/network access through your normal tools. Render and interact using install_renderer/evaluate_js. Before your first renderer, read {}/js/api.js and the examples in that source folder (examples/sdf.js demonstrates the bundled SDF font). The API is a small native WebGPU-style subset, not browser WebGPU: no DOM, Canvas2D, WebGL, or browser globals. api.help(path) and function.toString() expose source documentation. Keep meaningful interaction local via api.onEvent; only explicit api.emit(type,payload) wakes you. After installing or changing a renderer, check read_console for script/GPU errors and fix new errors before finishing. The virtual console also holds console.log/warn/error output; use after_id to read incrementally. Errors are recorded without automatically waking you. No screenshots are supplied automatically. Use terminal/Python to prepare files, then api.files to upload bytes/images to GPU. The host owns the bottom prompt bar. Preserve the user’s workspace and renderer state when appropriate. Answer concisely and make interfaces directly on the canvas.",env!("CARGO_MANIFEST_DIR"))
+    format!("You control Field, an experimental native GPU desktop. You have full computer/network access through your normal tools. Render and interact using install_renderer/evaluate_js. Before your first renderer, read {}/js/api.js and the examples in that source folder (examples/sdf.js demonstrates the bundled SDF font). The API is a small native WebGPU-style subset, not browser WebGPU: no DOM, Canvas2D, WebGL, or browser globals. api.help(path) and function.toString() expose source documentation. Keep meaningful interaction local via api.onEvent; explicit api.emit(type,payload) requests your attention. After installing or changing a renderer, check read_console for script/GPU errors and fix new errors before finishing. The virtual console also holds console.log/warn/error output; use after_id to read incrementally. An error prompts you to check the console when idle; errors during a turn are recorded without queuing another prompt. No screenshots are supplied automatically. Use terminal/Python to prepare files, then api.files to upload bytes/images to GPU. The host owns the bottom prompt bar. Preserve the user’s workspace and renderer state when appropriate. Answer concisely and make interfaces directly on the canvas.",env!("CARGO_MANIFEST_DIR"))
 }
 struct Actor {
     server: Option<Server>,
@@ -238,6 +239,17 @@ impl Actor {
     fn submit(&mut self, text: String) {
         self.queue.push_back(text);
         self.ensure();
+    }
+    fn console_error(&mut self) {
+        // Decide here, rather than using the UI's potentially stale busy status.
+        if self.turn.is_none()
+            && !self.starting
+            && self.queue.is_empty()
+            && self.semantic.is_empty()
+            && !self.stop_requested
+        {
+            self.submit("An error was recorded in the virtual console. Check read_console (follow next_id with after_id until latest_id), fix the underlying issue, and check the console again.".into());
+        }
     }
     fn message(&mut self, v: Value) {
         if v["__connection"]
@@ -448,6 +460,7 @@ pub fn spawn(runtime: runtime::Client, ui: Sender<Event>) -> Client {
                 recv(rx)->command=>match command{
                     Ok(CommandIn::Submit(text))=>a.submit(text),
                     Ok(CommandIn::Semantic(event))=>{a.semantic.push(event);a.ensure();},
+                    Ok(CommandIn::ConsoleError)=>a.console_error(),
                     Ok(CommandIn::New)=>{if a.turn.is_some(){a.call("interrupt","turn/interrupt",json!({"threadId":a.thread,"turnId":a.turn}),None);}a.generation+=1;a.pending.retain(|_,p|p.kind=="init");a.semantic.clear();a.stop_requested=false;a.thread=None;a.turn=None;a.starting=false;a.starting_id=None;a.queue.clear();let _=a.ui.send(Event::Fresh);a.status();},
                     Ok(CommandIn::Stop)=>{a.queue.clear();a.semantic.clear();a.stop_requested=a.turn.is_some()||a.starting;a.pump();},
                     _=>break,
@@ -547,5 +560,48 @@ mod tests {
         );
         assert_eq!(a.pending.get(&a.serial).unwrap().kind, "interrupt");
         assert!(!a.stop_requested);
+    }
+    #[test]
+    fn console_error_wakes_idle_agent_once_then_can_wake_a_later_idle_turn() {
+        let mut a = actor();
+        a.console_error();
+        let first = a.serial;
+        assert!(a.starting);
+        assert!(a.pending[&first]
+            .text
+            .as_ref()
+            .unwrap()
+            .contains("read_console"));
+        a.console_error();
+        assert_eq!(a.serial, first);
+        assert!(a.queue.is_empty());
+        a.message(
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn1"}}}),
+        );
+        a.console_error();
+        a.message(
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn1"}}}),
+        );
+        assert!(!a.starting);
+        assert!(a.queue.is_empty());
+        a.console_error();
+        assert!(a.starting);
+        assert!(a.serial > first);
+    }
+    #[test]
+    fn console_errors_do_not_steer_or_queue_prompts_for_existing_work() {
+        for state in 0..4 {
+            let mut a = actor();
+            match state {
+                0 => a.turn = Some("active".into()),
+                1 => a.starting = true,
+                2 => a.queue.push_back("user prompt".into()),
+                _ => a.semantic.push(json!({"type":"button"})),
+            }
+            let queued = a.queue.clone();
+            a.console_error();
+            assert_eq!(a.serial, 0);
+            assert_eq!(a.queue, queued);
+        }
     }
 }

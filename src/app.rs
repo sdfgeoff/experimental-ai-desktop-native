@@ -116,6 +116,7 @@ impl App {
                 Notice::Error(s) => {
                     self.log(format!("[error] {s}"));
                     self.error = s;
+                    let _ = self.agent.tx.send(CommandIn::ConsoleError);
                 }
                 Notice::Action(v) => {
                     self.log(format!("emit: {v}"));
