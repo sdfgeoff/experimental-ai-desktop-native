@@ -5,6 +5,8 @@ const folders=[...new Set(photos.map(p=>p.folder))].sort();
 let folder=folders.find(p=>p.endsWith('/PhotoReview/SamplePhotos'))||null;
 let scroll=0,folderScroll=0,selected=-1,hover=null,targets=[],filtered=[];
 const cache=new Map();
+const folderCounts=new Map();for(const p of photos)folderCounts.set(p.folder,(folderCounts.get(p.folder)||0)+1);
+let dirty=true,needsImages=false,loadsThisFrame=0,lastWidth=0,lastHeight=0;
 const screen=gpu.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
 const vertices=gpu.createBuffer({size:2097152,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
 const sampler=gpu.createSampler({magFilter:'linear'});
@@ -30,23 +32,27 @@ function binding(texture,pipelineId){return gpu.createBindGroup({layout:gpu.getB
 const atlas=gpu.createTexture({size:[font.width,font.height],format:'r8unorm',usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING});gpu.writeTexture(atlas,font.pixels);
 const uiGroup=binding(atlas,ui);
 function imageFor(p){
- if(cache.has(p.path)){const v=cache.get(p.path);cache.delete(p.path);cache.set(p.path,v);return v;}
- const im=api.files.image(p.preview),texture=gpu.createTexture({size:[im.width,im.height],format:'rgba8unorm',usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING});gpu.writeTexture(texture,im.pixels);
- const value={texture,group:binding(texture,photo),w:im.width,h:im.height};cache.set(p.path,value);return value;
+ const path=selected<0?(p.thumbnail||p.preview):p.preview;
+ if(cache.has(path)){const v=cache.get(path);cache.delete(path);cache.set(path,v);return v;}
+ if(loadsThisFrame>=1){needsImages=true;return null;}
+ loadsThisFrame++;
+ const im=api.files.image(path),texture=gpu.createTexture({size:[im.width,im.height],format:'rgba8unorm',usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING});gpu.writeTexture(texture,im.pixels);
+ const value={texture,group:binding(texture,photo),w:im.width,h:im.height};cache.set(path,value);return value;
 }
 const white=[0.92,0.93,0.94,1],muted=[0.53,0.58,0.62,1],accent=[0.72,0.86,0.65,1];
 let data=[],draws=[];
-function quad(x,y,w,h,u,v,uw,vh,color,pipe=ui,group=uiGroup){const first=data.length/8;for(const [a,b] of [[0,0],[1,0],[0,1],[0,1],[1,0],[1,1]])data.push(x+a*w,y+b*h,u+a*uw,v+b*vh,...color);const prev=draws[draws.length-1];if(prev&&prev.pipe===pipe&&prev.group===group)prev.count+=6;else draws.push({pipe,group,first,count:6});}
+function quad(x,y,w,h,u,v,uw,vh,color,pipe=ui,group=uiGroup){const first=data.length/8;for(const [a,b] of [[0,0],[1,0],[0,1],[0,1],[1,0],[1,1]])data.push(x+a*w,y+b*h,u+a*uw,v+b*vh,color[0],color[1],color[2],color[3]);const prev=draws[draws.length-1];if(prev&&prev.pipe===pipe&&prev.group===group)prev.count+=6;else draws.push({pipe,group,first,count:6});}
 function rect(x,y,w,h,c){quad(x,y,w,h,-1,0,0,0,c);}
 function text(s,x,y,size=16,c=white,max=1000){let end=x+max;const scale=size/font.size;for(const ch of s){const g=font.glyphs[ch]||font.glyphs['?'];if(x+g.advance*scale>end)break;quad(x+g.xOffset*scale,y+g.yOffset*scale,g.width*scale,g.height*scale,g.x/font.width,g.y/font.height,g.width/font.width,g.height/font.height,c);x+=g.advance*scale;}}
 function button(label,x,y,w,fn,active=false){rect(x,y,w,34,active?[0.22,0.30,0.23,1]:[0.12,0.15,0.17,1]);text(label,x+12,y+23,15,active?accent:white,w-20);targets.push({x,y,w,h:34,fn});}
-function drawImage(p,x,y,w,h){const im=imageFor(p),s=Math.min(w/im.w,h/im.h),iw=im.w*s,ih=im.h*s;quad(x+(w-iw)/2,y+(h-ih)/2,iw,ih,0,0,1,1,[1,1,1,1],photo,im.group);}
+function drawImage(p,x,y,w,h){const im=imageFor(p);if(!im)return;const s=Math.min(w/im.w,h/im.h),iw=im.w*s,ih=im.h*s;quad(x+(w-iw)/2,y+(h-ih)/2,iw,ih,0,0,1,1,[1,1,1,1],photo,im.group);}
 function refresh(){filtered=photos.filter(p=>!folder||p.folder===folder);}
 refresh();
 function choose(f){folder=f;scroll=0;selected=-1;refresh();}
 function move(d){selected=Math.max(0,Math.min(filtered.length-1,selected+d));}
 api.onEvent(e=>{
- if(e.type==='pointermove')hover={x:e.x,y:e.y};
+ if(e.type==='pointermove')return;
+ if(['pointerdown','wheel','keydown','resize'].includes(e.type))dirty=true;
  if(e.type==='pointerdown'&&e.button===0){const t=targets.slice().reverse().find(t=>e.x>=t.x&&e.x<t.x+t.w&&e.y>=t.y&&e.y<t.y+t.h);if(t)t.fn();}
  if(e.type==='wheel'&&selected<0){if(e.x<280)folderScroll=Math.max(0,Math.min(Math.max(0,folders.length*47-(api.height-265)),folderScroll+e.deltaY));else scroll=Math.max(0,scroll+e.deltaY);}
  if(e.type==='keydown'){
@@ -56,6 +62,8 @@ api.onEvent(e=>{
  }
 });
 api.onFrame(({width:w,height:h})=>{
+ if(!dirty&&w===lastWidth&&h===lastHeight)return;
+ dirty=false;lastWidth=w;lastHeight=h;needsImages=false;loadsThisFrame=0;
  data=[];draws=[];targets=[];
  rect(0,0,w,h,[0.043,0.055,0.064,1]);
  text('Photos',30,54,32);text('ON THIS COMPUTER',31,80,11,muted);
@@ -73,7 +81,7 @@ api.onFrame(({width:w,height:h})=>{
   text('FOLDERS',25,192,12,muted);
   let y=212-folderScroll;
   for(const f of folders){
-   if(y>=206&&y+42<h-52){const count=photos.filter(p=>p.folder===f).length;button(f.split('/').pop()+'  ('+count+')',20,y,240,()=>choose(f),f===folder);text(f.replace('/home/geoffrey/',''),27,y+43,10,muted,230);}
+   if(y>=206&&y+42<h-52){const count=folderCounts.get(f);button(f.split('/').pop()+'  ('+count+')',20,y,240,()=>choose(f),f===folder);text(f.replace('/home/geoffrey/',''),27,y+43,10,muted,230);}
    y+=47;
   }
   const left=310,area=w-left-30,cols=Math.max(1,Math.floor(area/290)),cw=(area-(cols-1)*20)/cols,rowH=cw*0.66+61;
@@ -93,5 +101,8 @@ api.onFrame(({width:w,height:h})=>{
  gpu.writeBuffer(vertices,new Float32Array(data));gpu.writeBuffer(screen,new Float32Array([w,h,0,0]));
  const commands=[{op:'vertex',slot:0,id:vertices}];for(const d of draws)commands.push({op:'pipeline',id:d.pipe},{op:'group',index:0,id:d.group},{op:'draw',count:d.count,firstVertex:d.first});
  gpu.submit([{op:'render',attachment:{view:0,clearValue:[0.043,0.055,0.064,1]},commands}]);
+ dirty=needsImages;
  while(cache.size>80){const key=cache.keys().next().value;const v=cache.get(key);gpu.destroy(v.group);gpu.destroy(v.texture);cache.delete(key);}
 });
+
+api.photoGallery={inspect:()=>({folder,selected,count:filtered.length,cached:cache.size,needsImages,dirty})};

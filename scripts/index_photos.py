@@ -22,15 +22,20 @@ for base, dirs, files in os.walk(args.root):
 def prepare(path):
     try:
         stat = path.stat()
-        key = hashlib.sha256(f'{path}:{stat.st_mtime_ns}:{stat.st_size}'.encode()).hexdigest()[:24]
+        key = hashlib.sha256(f'v2:{path}:{stat.st_mtime_ns}:{stat.st_size}'.encode()).hexdigest()[:24]
         preview = out / (key + '.jpg')
+        thumbnail = out / (key + '-thumb.jpg')
         with Image.open(path) as image:
             w, h = image.size
             if not preview.exists():
                 image = ImageOps.exif_transpose(image)
-                image.thumbnail((1600, 1200))
+                image.thumbnail((800, 600))
                 image.convert('RGB').save(preview, quality=85)
-        return dict(path=str(path), preview=str(preview), name=path.name,
+        if not thumbnail.exists():
+            with Image.open(preview) as image:
+                image.thumbnail((400, 300))
+                image.save(thumbnail, quality=80)
+        return dict(path=str(path), preview=str(preview), thumbnail=str(thumbnail), name=path.name,
                     folder=str(path.parent), width=w, height=h, modified=stat.st_mtime)
     except Exception as error:
         print(f'Skipped {path}: {error}')
