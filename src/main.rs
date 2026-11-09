@@ -7,7 +7,7 @@ fn main() -> Result<()> {
     let workspace = config::workspace_from_args(std::env::args_os().skip(1))?;
     std::env::set_current_dir(&workspace)
         .with_context(|| format!("Cannot enter workspace {}", workspace.display()))?;
-    std::fs::create_dir_all(".local")?;
+    field_native::runtime::prepare_workspace(&workspace)?;
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
@@ -30,6 +30,7 @@ mod smoke {
     use field_native::{gpu, runtime};
     fn agent_smoke() -> Result<()> {
         use std::time::{Duration, Instant};
+        runtime::prepare_workspace(std::env::current_dir()?)?;
         let gpu = gpu::Gpu::headless(320, 240)?;
         let (tx, notices) = crossbeam_channel::unbounded();
         let runtime = runtime::spawn(gpu.device, gpu.queue, tx);
@@ -94,7 +95,9 @@ mod smoke {
     #[ignore = "uses the installed Codex account; run explicitly with --ignored --test-threads=1"]
     fn codex_smoke() -> Result<()> {
         let previous = std::env::current_dir()?;
-        let workspace = previous.join(".local/tests/codex-smoke");
+        let workspace = std::env::var_os("FIELD_SMOKE_WORKSPACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| previous.join(".local/tests/codex-smoke"));
         std::fs::create_dir_all(workspace.join("examples"))?;
         std::fs::write(
             workspace.join("examples/dots.js"),

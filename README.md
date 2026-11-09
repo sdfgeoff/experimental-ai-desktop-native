@@ -30,7 +30,7 @@ A configuration can contain:
 }
 ```
 
-The generated file stores the resolved absolute default path. You can change it to any workspace, including this repository to continue using its existing renderers and saved session. Existing files are not moved. `~` expands to your home directory. Relative workspace paths are resolved against the config file's directory; a relative config argument is resolved from the directory where you launched Field.
+The generated file stores the resolved absolute default path. You can change it to any directory for your desktop files and state. `~` expands to your home directory. Relative workspace paths are resolved against the config file's directory; a relative config argument is resolved from the directory where you launched Field.
 
 Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values replace `~/.config` and `~/.local/share`. Unset, empty, or relative values use the standard [XDG defaults](https://specifications.freedesktop.org/basedir/latest/). A config without a `workspace` setting uses the data-directory default. Malformed configs and invalid workspace settings report an error without overwriting the file. No other application command-line switches are supported.
 
@@ -40,17 +40,24 @@ Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values repl
 2. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
 3. `/sdf` installs the SDF text/button demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
 4. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
-5. `/load examples/sdf.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
+5. `/load .local/field/examples/sdf.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
 
 The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
 
-## Desktop views
+## Workspace content
 
-`/load renderers/desktop.js` opens the light desktop shell with a local clock, rounded view panels, and Back/Forward navigation. Photos, Quadruped CAD, Jetting, and Files are registered in `renderers/views.json`. Prepare their local data with `python scripts/index_photos.py` and `python scripts/prepare_robot.py`. View resources and selections stay alive while navigating; history and its cursor are saved with `api.save`. Alt+Left and Alt+Right navigate history. New views register in the same catalog and open through `api.desktop.open(id)`.
+Desktop views, personal scripts, cached assets, and saved sessions belong in the configured workspace, outside this source repository. Prior experimental views and run artifacts have been removed. A fresh workspace starts with the built-in dots renderer.
 
-The Files view starts at Field's project tree. Select a file, click the text to place the caret, and type. Ctrl+S saves, Ctrl+F finds, Ctrl+Z undoes, and Ctrl+Y redoes. Shift+arrows or dragging select text. The path field opens a folder on Enter; Ctrl+A clears that field for replacement. Open buffers and recovery drafts persist under `.local/editor-session.json`; originals change only through Save. A disk-change check prevents silently overwriting external edits. Clipboard integration is not exposed by the current native input API. The desktop shell submits GPU frames only when its content, navigation, size, or minute clock changes; Field's native repaint loop is separate.
+The executable embeds the GPU API implementation/documentation, bundled examples, and font. Startup refreshes its own support files under `.local/field/` in the workspace. The agent reads those files or uses `api.help()`; it does not need this repository. Keep authored views elsewhere in the workspace, since host-owned support files may be refreshed when the application updates.
 
-Run `cargo run --locked --example render -- tests/desktop-smoke.js .local/desktop-test.png` to verify navigation, forward-history branching, state preservation, input coordinates, and the clock without changing saved history.
+To install a binary that runs independently of the checkout:
+
+```sh
+cargo build --release --locked --bin field-native
+install -Dm755 target/release/field-native ~/.local/bin/field-native
+```
+
+Run `~/.local/bin/field-native` with its optional config path. The `./run` script remains a development build launcher.
 
 ## File-based workflow
 
@@ -65,7 +72,7 @@ Paths can be absolute or relative to the workspace, including spaces. Asset path
 
 ## JavaScript contract
 
-Read [`js/api.js`](js/api.js): comments live inside the functions, so `api.help('gpu.submit')`, `api.help('files')`, and `api.gpu.submit.toString()` expose the same documentation from within the runtime. Standing agent instructions point to that source rather than embedding the whole API.
+Read [`js/api.js`](js/api.js): comments live inside the functions, so `api.help('gpu.submit')`, `api.help('files')`, and `api.gpu.submit.toString()` expose the same documentation from within the runtime. The built executable materializes this source as `.local/field/api.js` in the workspace; agent instructions point there rather than to the checkout.
 
 A renderer is a JavaScript script, executed inside an async function with global `api`. Register closures with `api.onFrame` and `api.onEvent`; use `api.state` for data that later tool evaluations should inspect. Top-level declarations are private to that installation. There is no module loader, timer API, `requestAnimationFrame`, browser `fetch`, or DOM. Native file/network operations are synchronous on the JS worker. Promise jobs that can resolve immediately are supported; unresolved promises fail rather than hanging forever.
 
@@ -149,5 +156,3 @@ cargo test --locked codex_smoke -- --ignored --test-threads=1
 Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
 The `render` Cargo example is a developer utility that executes the same QuickJS/GPU path without opening a window; its arguments are script path, output PNG, and optional frame count. These are not Field application flags. The ignored `codex_smoke` test uses the actual local Codex service in an isolated workspace: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model. Run it explicitly with one test thread; no screenshot is supplied to the agent.
-
-Editor checks: `node tests/editor-model.cjs` and `cargo run --locked --example render -- tests/editor-smoke.js .local/editor-test.png`. The integration check uses a dedicated scratch file and isolates draft recovery from the user's session.

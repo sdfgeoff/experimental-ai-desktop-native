@@ -24,6 +24,29 @@ use std::{
 
 pub const DEFAULT: &str = include_str!("../examples/dots.js");
 pub const API: &str = include_str!("../js/api.js");
+/// Materialize embedded host documentation; the installed app never reads its source checkout.
+pub fn prepare_workspace(workspace: impl AsRef<Path>) -> Result<()> {
+    let root = workspace.as_ref().join(".local/field");
+    for (name, text) in [
+        ("api.js", API),
+        ("examples/dots.js", DEFAULT),
+        ("examples/sdf.js", include_str!("../examples/sdf.js")),
+        (
+            "examples/inspect-state.js",
+            include_str!("../examples/inspect-state.js"),
+        ),
+    ] {
+        let path = root.join(name);
+        if std::fs::read(&path).is_ok_and(|data| data == text.as_bytes()) {
+            continue;
+        }
+        write_file(
+            path.to_str().context("Workspace path must be UTF-8")?,
+            text.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub enum Notice {
     Target(Arc<Target>),
@@ -532,6 +555,22 @@ mod tests {
     fn engine(source: &str) -> Engine {
         let (tx, _) = crossbeam_channel::unbounded();
         Engine::new(Gpu::headless(320, 240).unwrap(), source, tx).unwrap()
+    }
+    #[test]
+    fn embedded_documentation_is_available_without_source_files() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".local/tests/embedded-docs");
+        prepare_workspace(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(".local/field/api.js")).unwrap(),
+            API
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".local/field/examples/dots.js")).unwrap(),
+            DEFAULT
+        );
+        prepare_workspace(&root).unwrap();
     }
     #[test]
     fn console_error_records_once_and_notifies_host() {

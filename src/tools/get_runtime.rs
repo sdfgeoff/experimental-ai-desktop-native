@@ -47,7 +47,7 @@ impl Tool<RuntimeParameters> for GetRuntime {
             source: engine.source.clone(),
             source_path: engine.source_path.clone(),
             events: self.events.borrow().clone(),
-            api_source: "js/api.js",
+            api_source: ".local/field/api.js",
             backend:
                 "native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically",
         })
