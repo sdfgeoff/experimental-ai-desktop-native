@@ -17,9 +17,9 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT: &str = include_str!("../examples/dots.js");
@@ -129,11 +129,38 @@ impl Client {
     }
 }
 
+// Script deadlines use a monotonic clock; wall-clock adjustments must not pause renderers.
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+// A GPU validation callback can wait for device polling, especially while the
+// window is occluded. That wait is native work, not JavaScript execution time.
+struct NativeGpuWait<'a> {
+    deadline: &'a AtomicU64,
+    saved: u64,
+    started: u64,
+}
+impl<'a> NativeGpuWait<'a> {
+    fn new(deadline: &'a AtomicU64) -> Self {
+        Self {
+            deadline,
+            saved: deadline.swap(0, Ordering::Relaxed),
+            started: now(),
+        }
+    }
+}
+impl Drop for NativeGpuWait<'_> {
+    fn drop(&mut self) {
+        let restored = if self.saved == 0 {
+            0
+        } else {
+            self.saved
+                .saturating_add(now().saturating_sub(self.started))
+        };
+        self.deadline.store(restored, Ordering::Relaxed);
+    }
 }
 fn envelope(result: Result<Value>) -> String {
     match result {
@@ -285,9 +312,9 @@ impl Engine {
         let gpu = Rc::new(RefCell::new(gpu));
         ctx.with(|ctx|->rquickjs::Result<()> {
             let globals=ctx.globals();
-            let g=gpu.clone();globals.set("__gpu",Function::new(ctx.clone(),move|op:String,d:String|{envelope((||g.borrow_mut().call(&op,serde_json::from_str(&d)?))())})?)?;
-            let g=gpu.clone();globals.set("__upload",Function::new(ctx.clone(),move|op:String,id:u32,data:ArrayBuffer<'_>,options:String|{envelope((||{g.borrow().write(&op,id,/* SAFETY: synchronous read; QuickJS cannot reenter or mutate this owned ArrayBuffer. */ unsafe { data.as_bytes() }.context("Detached buffer")?,&serde_json::from_str(&options)?)?;Ok(Value::Null)})())})?)?;
-            let g=gpu.clone();globals.set("__readBuffer",Function::new(ctx.clone(),move|ctx:Ctx<'_>,id:u32|->rquickjs::Result<()> {let data=g.borrow().read_buffer(id).map_err(|e|Exception::throw_message(&ctx,&e.to_string()))?;ctx.globals().set("__binary",ArrayBuffer::new(ctx.clone(),data)?)})?)?;
+            let gpu_deadline=deadline.clone();let g=gpu.clone();globals.set("__gpu",Function::new(ctx.clone(),move|op:String,d:String|{let _wait=NativeGpuWait::new(&gpu_deadline);envelope((||g.borrow_mut().call(&op,serde_json::from_str(&d)?))())})?)?;
+            let gpu_deadline=deadline.clone();let g=gpu.clone();globals.set("__upload",Function::new(ctx.clone(),move|op:String,id:u32,data:ArrayBuffer<'_>,options:String|{let _wait=NativeGpuWait::new(&gpu_deadline);envelope((||{g.borrow().write(&op,id,/* SAFETY: synchronous read; QuickJS cannot reenter or mutate this owned ArrayBuffer. */ unsafe { data.as_bytes() }.context("Detached buffer")?,&serde_json::from_str(&options)?)?;Ok(Value::Null)})())})?)?;
+            let gpu_deadline=deadline.clone();let g=gpu.clone();globals.set("__readBuffer",Function::new(ctx.clone(),move|ctx:Ctx<'_>,id:u32|->rquickjs::Result<()> {let _wait=NativeGpuWait::new(&gpu_deadline);let data=g.borrow().read_buffer(id).map_err(|e|Exception::throw_message(&ctx,&e.to_string()))?;ctx.globals().set("__binary",ArrayBuffer::new(ctx.clone(),data)?)})?)?;
             globals.set("__readFile",Function::new(ctx.clone(),read_file)?)?;
             globals.set("__fetch",Function::new(ctx.clone(),fetch)?)?;
             globals.set("__writeFile",Function::new(ctx.clone(),|path:String,data:ArrayBuffer<'_>|envelope((||{write_file(&path,/* SAFETY: synchronous read; QuickJS cannot reenter or mutate this owned ArrayBuffer. */ unsafe { data.as_bytes() }.context("Detached buffer")?)?;Ok(Value::Null)})()))?)?;
@@ -628,6 +655,37 @@ mod tests {
         assert!(image.pixels().any(|p| p[1] > 100));
         std::fs::remove_file(".local/test-bytes.bin").unwrap();
     }
+    #[test]
+    fn gpu_waits_preserve_script_budget_and_busy_scripts_still_interrupt() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let e = engine("");
+        let deadline = e.deadline.clone();
+        e.ctx.with(|ctx| {
+            ctx.globals()
+                .set(
+                    "__testGpuWait",
+                    Function::new(ctx.clone(), move || {
+                        let _wait = NativeGpuWait::new(&deadline);
+                        std::thread::sleep(Duration::from_millis(250));
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+        // Enough bytecode after the native wait to force the interrupt handler to run.
+        assert_eq!(
+            e.eval(
+                "(()=>{__testGpuWait();let n=0;for(let i=0;i<20000;i++)n++;return n})()",
+                100
+            )
+            .unwrap(),
+            20000
+        );
+        assert!(e.eval("__testGpuWait();while(true){}", 40).is_err());
+        assert_eq!(e.deadline.load(Ordering::Relaxed), 0);
+        assert_eq!(e.eval("6*7", 100).unwrap(), 42);
+    }
+
     #[test]
     fn sdf_text_draws_pixels_and_only_explicit_actions_emit() {
         let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
