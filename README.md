@@ -1,0 +1,88 @@
+# Field native
+
+An experimental AI-controlled desktop canvas in a native Rust window. QuickJS runs the agent's JavaScript; `wgpu` executes its WGSL shaders. The native host draws the prompt bar with egui. There is no browser, DOM, JavaScript web server, or Canvas2D.
+
+This is an independent repository beside `experimental-ai-dekstop`. The browser project is unchanged.
+
+## Run
+
+```sh
+./run
+```
+
+The first build downloads Rust dependencies. The pinned toolchain is Rust 1.94.1. Linux needs X11 or Wayland and a working Vulkan graphics driver. This machine has the required libraries and an NVIDIA Vulkan adapter.
+
+The canvas starts with spinning dots. Codex starts lazily when you submit a message or the renderer explicitly emits an action. It uses the installed `codex app-server` and your existing Codex login. Set `CODEX_BIN` to select another executable. Node is not part of Field; an installed Codex launcher may independently use Node.
+
+The built executable is `target/debug/field-native`. The font, JavaScript API, and default renderer are embedded in it. `--workspace DIR` chooses the working directory for Codex, local files, and session state. Otherwise the working directory is used; `./run` chooses this repository.
+
+## Use
+
+1. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
+2. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
+3. `/sdf` installs the SDF text/button demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
+4. `/inspect` opens the source editor and runtime logs. Apply tries a replacement renderer. `/resume` restarts frames after a runtime error.
+5. `/load examples/sdf.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
+
+The current renderer is saved in `.local/renderer.js` and restored on launch. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove the two local files to discard the saved canvas and state.
+
+## JavaScript contract
+
+Read [`js/api.js`](js/api.js): comments live inside the functions, so `api.help('gpu.submit')`, `api.help('files')`, and `api.gpu.submit.toString()` expose the same documentation from within the runtime. Standing agent instructions point to that source rather than embedding the whole API.
+
+A renderer is a JavaScript script, executed inside an async function with global `api`. Register closures with `api.onFrame` and `api.onEvent`; use `api.state` for data that later tool evaluations should inspect. Top-level declarations are private to that installation. There is no module loader, timer API, `requestAnimationFrame`, browser `fetch`, or DOM. Native file/network operations are synchronous on the JS worker. Promise jobs that can resolve immediately are supported; unresolved promises fail rather than hanging forever.
+
+```js
+api.onEvent(event => {
+  if (event.type === 'pointerdown' && insideMyButton(event)) {
+    api.emit('button', { id: 'open-file' });
+  }
+});
+```
+
+Raw pointer, wheel, keyboard, text, and resize events go to the local handler. Only `api.emit()` wakes Codex. Explicit notifications arriving during a turn are batched for the next turn; prompt-bar followups steer immediately. Coordinates and frame dimensions are physical canvas pixels; time and delta are seconds. Keyboard `key` and `code` use egui names, not DOM key names. There is one frame handler and one event handler per installation.
+
+[`examples/dots.js`](examples/dots.js) shows shader rendering and uniform uploads. [`examples/sdf.js`](examples/sdf.js) shows GPU text, local hit testing, state, and explicit action emission.
+
+## GPU and disk access
+
+`api.gpu` is a deliberately small WebGPU-style wrapper, **not the browser WebGPU API**. Resources are numeric handles. Handle `0` denotes the current canvas texture view and survives resizing. Commands are batched JavaScript descriptors submitted to a native encoder.
+
+1. Supports WGSL render and compute pipelines; vertex/index/uniform/storage buffers; bind groups derived from automatic pipeline layouts; samplers and 2D textures; indexed/instanced drawing; depth testing; scissor rectangles; compute dispatch; buffer copies and readback.
+2. Render passes have one color attachment. Textures have one mip, one layer, and one sample. The source documents supported texture/vertex formats and descriptor fields. Explicit pipeline layouts, storage-texture bind groups, dynamic offsets, mipmaps, multiple render targets, WebGL/GLSL, and the complete WebGPU compatibility surface are not implemented.
+3. Uploads accept `ArrayBuffer` or typed arrays directly. `api.files.read(path)` reads binary files; `api.files.image(path)` decodes PNG/JPEG/WebP into RGBA pixels. Codex can use shell/Python to prepare data on disk, then upload it without an HTTP asset server. `api.files` also reads text/JSON, lists directories, and writes files. `api.fetch(url)` performs a native HTTP GET with a 20-second timeout and 128 MiB response limit.
+4. `api.font` includes a bundled 1024×1024 R8 SDF atlas, glyph metrics, and pixels; the atlas is also readable as `api.files.read('@font/atlas')`. The font is Liberation Sans, under the [included SIL Open Font License](assets/FONT-LICENSE). Canvas text is rendered by the agent's shaders; egui separately renders the fixed host controls.
+
+Codex threads use `danger-full-access` and `approvalPolicy: never`, as requested. Native file reads/writes use ordinary process permissions, with no workspace jail. This is an application under your existing window manager, not a compositor or a getty session.
+
+## Runtime layout and recovery
+
+```text
+native window + egui prompt ──channels── Codex actor ──stdio JSONL── codex app-server
+          │                                  │
+          └────────channels───────── QuickJS worker
+                                            │
+                                      native GPU registry
+                                            │
+                                     wgpu offscreen texture
+                                            │
+                              egui samples the texture directly
+```
+
+The UI and agent connection remain responsive while JavaScript runs. A candidate renderer gets a fresh JS context, GPU registry, and canvas. Setup and its first frame must succeed before it replaces the active renderer. Filesystem/network side effects are ordinary native operations and are not rolled back if candidate setup fails.
+
+QuickJS has a 256 MiB JS heap limit, 1 MiB stack limit, five-second setup/evaluation budget, and 200 ms frame budget. A failing frame pauses rendering; a failing input handler pauses local callbacks. Both leave the prompt available; `/resume` enables both again. These are recovery mechanisms for script errors, not a security sandbox. Native I/O may take longer than the JS deadline; a hung graphics driver or hostile GPU workload is outside the JS interrupt mechanism.
+
+## Checks
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+./run --render examples/sdf.js --output .local/sdf.png --frames 2
+./run --agent-smoke
+```
+
+Tests require a GPU adapter. They check compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
+
+`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example, evaluates the native API, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.

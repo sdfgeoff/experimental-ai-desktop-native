@@ -1,0 +1,23 @@
+[package]
+name = "field-native"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pollster = "0.4"
+rquickjs = { version = "0.14", features = ["array-buffer"] }
+serde_json = "1"
+ureq = "2.12"
+wgpu = "24.0.5"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

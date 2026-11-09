@@ -1,0 +1,470 @@
+use crate::gpu::{Gpu, Target};
+use anyhow::{anyhow, Context as _, Result};
+use crossbeam_channel::{Receiver, Sender};
+use rquickjs::{
+    ArrayBuffer, CatchResultExt, Context, Ctx, Exception, Function, Runtime, Value as JsValue,
+};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const DEFAULT: &str = include_str!("../examples/dots.js");
+pub const API: &str = include_str!("../js/api.js");
+#[derive(Clone)]
+pub enum Notice {
+    Target(Arc<Target>),
+    Log(String),
+    Action(Value),
+    Error(String),
+}
+#[derive(Clone)]
+pub struct Client {
+    pub tx: Sender<Request>,
+}
+pub struct Request {
+    pub op: String,
+    pub args: Value,
+    pub reply: Sender<Value>,
+}
+impl Client {
+    pub fn request(&self, op: &str, args: Value) -> Receiver<Value> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = self.tx.send(Request {
+            op: op.into(),
+            args,
+            reply: tx,
+        });
+        rx
+    }
+    pub fn input(&self, event: Value) {
+        let _ = self.request("event", event);
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn envelope(result: Result<Value>) -> String {
+    match result {
+        Ok(v) => json!({"value":v}),
+        Err(e) => json!({"error":e.to_string()}),
+    }
+    .to_string()
+}
+fn read_file<'js>(ctx: Ctx<'js>, path: String) -> rquickjs::Result<ArrayBuffer<'js>> {
+    let data = if path == "@font/atlas" {
+        Ok(include_bytes!("../assets/font.bin").to_vec())
+    } else {
+        std::fs::read(&path)
+    };
+    ArrayBuffer::new(
+        ctx.clone(),
+        data.map_err(|e| Exception::throw_message(&ctx, &format!("{path}: {e}")))?,
+    )
+}
+fn fetch<'js>(ctx: Ctx<'js>, url: String) -> rquickjs::Result<ArrayBuffer<'js>> {
+    let get = || -> Result<Vec<u8>> {
+        let response = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .get(&url)
+            .call()?;
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(
+            &mut response.into_reader().take(128 * 1024 * 1024 + 1),
+            &mut data,
+        )?;
+        anyhow::ensure!(
+            data.len() <= 128 * 1024 * 1024,
+            "HTTP response exceeds 128 MiB"
+        );
+        Ok(data)
+    };
+    ArrayBuffer::new(
+        ctx.clone(),
+        get().map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?,
+    )
+}
+fn write_file(path: &str, data: &[u8]) -> Result<()> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, data)?;
+    Ok(())
+}
+
+pub struct Engine {
+    ctx: Context,
+    _rt: Runtime,
+    pub gpu: Rc<RefCell<Gpu>>,
+    deadline: Arc<AtomicU64>,
+    pub source: String,
+    pub running: bool,
+    events_running: bool,
+}
+impl Engine {
+    pub fn new(gpu: Gpu, source: &str, notice: Sender<Notice>) -> Result<Self> {
+        let rt = Runtime::new().map_err(|e| anyhow!("{e}"))?;
+        rt.set_memory_limit(256 * 1024 * 1024);
+        rt.set_max_stack_size(1024 * 1024);
+        let deadline = Arc::new(AtomicU64::new(0));
+        let check = deadline.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let d = check.load(Ordering::Relaxed);
+            d != 0 && now() > d
+        })));
+        let ctx = Context::full(&rt).map_err(|e| anyhow!("{e}"))?;
+        let gpu = Rc::new(RefCell::new(gpu));
+        ctx.with(|ctx|->rquickjs::Result<()> {
+            let globals=ctx.globals();
+            let g=gpu.clone();globals.set("__gpu",Function::new(ctx.clone(),move|op:String,d:String|{envelope((||g.borrow_mut().call(&op,serde_json::from_str(&d)?))())})?)?;
+            let g=gpu.clone();globals.set("__upload",Function::new(ctx.clone(),move|op:String,id:u32,data:ArrayBuffer<'_>,options:String|{envelope((||{g.borrow().write(&op,id,/* SAFETY: synchronous read; QuickJS cannot reenter or mutate this owned ArrayBuffer. */ unsafe { data.as_bytes() }.context("Detached buffer")?,&serde_json::from_str(&options)?)?;Ok(Value::Null)})())})?)?;
+            let g=gpu.clone();globals.set("__readBuffer",Function::new(ctx.clone(),move|ctx:Ctx<'_>,id:u32|->rquickjs::Result<()> {let data=g.borrow().read_buffer(id).map_err(|e|Exception::throw_message(&ctx,&e.to_string()))?;ctx.globals().set("__binary",ArrayBuffer::new(ctx.clone(),data)?)})?)?;
+            globals.set("__readFile",Function::new(ctx.clone(),read_file)?)?;
+            globals.set("__fetch",Function::new(ctx.clone(),fetch)?)?;
+            globals.set("__writeFile",Function::new(ctx.clone(),|path:String,data:ArrayBuffer<'_>|envelope((||{write_file(&path,/* SAFETY: synchronous read; QuickJS cannot reenter or mutate this owned ArrayBuffer. */ unsafe { data.as_bytes() }.context("Detached buffer")?)?;Ok(Value::Null)})()))?)?;
+            globals.set("__io",Function::new(ctx.clone(),|ctx:Ctx<'_>,op:String,d:String|envelope((||{
+                let d:Value=serde_json::from_str(&d)?;let path=d["path"].as_str().context("Missing path")?;
+                match op.as_str(){
+                    "text"=>Ok(json!(std::fs::read_to_string(path)?)),
+                    "writeText"=>{write_file(path,d["text"].as_str().unwrap_or("").as_bytes())?;Ok(Value::Null)},
+                    "list"=>Ok(Value::Array(std::fs::read_dir(path)?.map(|e|{let e=e?;Ok(json!({"name":e.file_name().to_string_lossy(),"directory":e.file_type()?.is_dir()}))}).collect::<Result<_>>()?)),
+                    "image"=>{let img=image::open(path)?.into_rgba8();let (w,h)=img.dimensions();let data=ArrayBuffer::new(ctx.clone(),img.into_raw()).map_err(|e|anyhow!("{e}"))?;ctx.globals().set("__binary",data).map_err(|e|anyhow!("{e}"))?;Ok(json!({"width":w,"height":h}))},
+                    _=>Err(anyhow!("Unknown file operation")),
+                }
+            })()))?)?;
+            let n=notice.clone();globals.set("__emit",Function::new(ctx.clone(),move|s:String|{if let Ok(v)=serde_json::from_str(&s){let _=n.send(Notice::Action(v));}})?)?;
+            globals.set("__log",Function::new(ctx.clone(),move|s:String|{let _=notice.send(Notice::Log(s));})?)?;
+            globals.set("__width",gpu.borrow().target.width)?;globals.set("__height",gpu.borrow().target.height)?;
+            globals.set("__initialState",std::fs::read_to_string(".local/state.json").ok().filter(|s|serde_json::from_str::<Value>(s).is_ok()).unwrap_or("{}".into()))?;
+            ctx.eval::<(),_>(format!("globalThis.__font_meta={};",include_str!("../assets/font.json")))?;
+            Ok(())
+        }).map_err(|e|anyhow!("Native bindings: {e}"))?;
+        let engine = Self {
+            ctx,
+            _rt: rt,
+            gpu,
+            deadline,
+            source: source.into(),
+            running: true,
+            events_running: true,
+        };
+        engine.eval(API, 3000)?;
+        engine.eval(&format!("(async()=>{{\n{source}\n}})()"), 5000)?;
+        engine.frame(0.)?;
+        Ok(engine)
+    }
+    pub fn eval(&self, code: &str, budget: u64) -> Result<Value> {
+        self.deadline.store(now() + budget, Ordering::Relaxed);
+        let result = self.ctx.with(|ctx| -> Result<Value> {
+            let value = ctx
+                .eval::<JsValue, _>(code)
+                .catch(&ctx)
+                .map_err(|e| anyhow!("{e}"))?;
+            let value = if let Some(promise) = value.as_promise() {
+                promise
+                    .finish::<JsValue>()
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("{e}"))?
+            } else {
+                value
+            };
+            if value.is_undefined() {
+                return Ok(Value::Null);
+            }
+            let text = ctx
+                .json_stringify(value)
+                .catch(&ctx)
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|s| s.to_string())
+                .transpose()
+                .map_err(|e| anyhow!("{e}"))?;
+            Ok(text
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null))
+        });
+        self.deadline.store(0, Ordering::Relaxed);
+        result
+    }
+    pub fn frame(&self, time: f64) -> Result<()> {
+        self.eval(&format!("__frame({time})"), 200)?;
+        Ok(())
+    }
+    pub fn event(&self, event: Value) -> Result<()> {
+        self.eval(&format!("__event({})", json!(event.to_string())), 500)?;
+        Ok(())
+    }
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        self.gpu.borrow().snapshot()
+    }
+}
+
+pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -> Client {
+    let (tx, rx) = crossbeam_channel::unbounded::<Request>();
+    std::thread::spawn(move || {
+        let source =
+            std::fs::read_to_string(".local/renderer.js").unwrap_or_else(|_| DEFAULT.into());
+        let mut engine = match Engine::new(
+            Gpu::new(device.clone(), queue.clone(), 960, 640),
+            &source,
+            notice.clone(),
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = notice.send(Notice::Error(format!("Saved renderer: {e}")));
+                match Engine::new(
+                    Gpu::new(device.clone(), queue.clone(), 960, 640),
+                    DEFAULT,
+                    notice.clone(),
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = notice.send(Notice::Error(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        };
+        let _ = notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+        let start = Instant::now();
+        let mut events = Vec::<Value>::new();
+        loop {
+            let tick = Instant::now();
+            for _ in 0..128 {
+                let request = match rx.try_recv() {
+                    Ok(r) => r,
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+                };
+                if request.op == "shutdown" {
+                    drop(engine);
+                    drop(device);
+                    drop(queue);
+                    let _ = request.reply.send(json!({"ok":true,"result":null}));
+                    return;
+                }
+                let result = (|| -> Result<Value> {
+                    match request.op.as_str() {
+                        "install_renderer" => {
+                            let source =
+                                request.args["code"].as_str().context("code is required")?;
+                            let (w, h) = {
+                                let g = engine.gpu.borrow();
+                                (g.target.width, g.target.height)
+                            };
+                            // Candidate setup and its first frame must succeed before replacing the live renderer.
+                            let candidate = Engine::new(
+                                Gpu::new(device.clone(), queue.clone(), w, h),
+                                source,
+                                notice.clone(),
+                            )?;
+                            write_file(".local/renderer.js", source.as_bytes())?;
+                            engine = candidate;
+                            let _ = notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+                            Ok(json!({"installed":true,"width":w,"height":h}))
+                        }
+                        "evaluate_js" => engine.eval(
+                            &format!(
+                                "(async()=>{{ {} }})()",
+                                request.args["code"].as_str().unwrap_or("")
+                            ),
+                            5000,
+                        ),
+                        "get_runtime" => Ok(
+                            json!({"width":engine.gpu.borrow().target.width,"height":engine.gpu.borrow().target.height,"running":engine.running,"eventsRunning":engine.events_running,"state":engine.eval("api.state",500).unwrap_or(Value::Null),"source":engine.source,"events":events,"apiSource":"js/api.js","backend":"native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically"}),
+                        ),
+                        "read_events" => Ok(json!(std::mem::take(&mut events))),
+                        "capture_screen" => {
+                            let path = request.args["path"].as_str().unwrap_or(".local/canvas.png");
+                            write_file(path, &engine.snapshot()?)?;
+                            Ok(json!({"path":path}))
+                        }
+                        "event" => {
+                            let event = request.args;
+                            if event["type"] == "resize" {
+                                let w = event["width"].as_u64().unwrap_or(1) as u32;
+                                let h = event["height"].as_u64().unwrap_or(1) as u32;
+                                engine.gpu.borrow_mut().resize(w, h);
+                                let _ =
+                                    notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+                            }
+                            events.push(event.clone());
+                            if events.len() > 128 {
+                                events.remove(0);
+                            }
+                            // Keep host dimensions current even when a broken input callback is paused.
+                            if engine.events_running {
+                                if let Err(error) = engine.event(event) {
+                                    engine.events_running = false;
+                                    let _ = notice.send(Notice::Error(format!(
+                                        "Input handler paused: {error}"
+                                    )));
+                                }
+                            } else if event["type"] == "resize" {
+                                engine.eval(
+                                    &format!(
+                                        "api.width={};api.height={};",
+                                        engine.gpu.borrow().target.width,
+                                        engine.gpu.borrow().target.height
+                                    ),
+                                    500,
+                                )?;
+                            }
+                            Ok(Value::Null)
+                        }
+                        "resume" => {
+                            engine.running = true;
+                            engine.events_running = true;
+                            Ok(Value::Null)
+                        }
+                        _ => Err(anyhow!("Unknown runtime command: {}", request.op)),
+                    }
+                })();
+                let answer = match result {
+                    Ok(v) => json!({"ok":true,"result":v}),
+                    Err(e) => json!({"ok":false,"error":e.to_string()}),
+                };
+                let _ = request.reply.send(answer);
+            }
+            if engine.running {
+                if let Err(e) = engine.frame(start.elapsed().as_secs_f64()) {
+                    engine.running = false;
+                    let _ = notice.send(Notice::Error(format!("Renderer paused: {e}")));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
+        }
+    });
+    Client { tx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn engine(source: &str) -> Engine {
+        let (tx, _) = crossbeam_channel::unbounded();
+        Engine::new(Gpu::headless(320, 240).unwrap(), source, tx).unwrap()
+    }
+    #[test]
+    fn gpu_compute_binary_files_and_error_recovery() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let e = engine(DEFAULT);
+        let value=e.eval(r#"(()=>{
+            const g=api.gpu;
+            const b=g.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
+            g.writeBuffer(b,new Uint32Array([1,2,3,4]));
+            const m=g.createShaderModule({code:'@group(0) @binding(0) var<storage,read_write> values:array<u32>; @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3u){values[id.x]*=3u;}'});
+            const p=g.createComputePipeline({compute:{module:m}});
+            const group=g.createBindGroup({layout:g.getBindGroupLayout(p,0,'compute'),entries:[{binding:0,resource:{kind:'buffer',id:b}}]});
+            g.submit([{op:'compute',commands:[{op:'pipeline',id:p},{op:'group',index:0,id:group},{op:'dispatch',x:4}]}]);
+            api.files.write('.local/test-bytes.bin',new Uint32Array([11,22,33,44]));
+            const disk=new Uint32Array(api.files.read('.local/test-bytes.bin'));
+            const atlas=g.createTexture({size:[api.font.width,api.font.height],format:'r8unorm',usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING});
+            g.writeTexture(atlas,api.files.read('@font/atlas'));
+            return {gpu:Array.from(new Uint32Array(g.readBuffer(b))),disk:Array.from(disk),docs:api.help('gpu.submit').includes('Batched encoder'),font:api.font.pixels.length};
+        })()"#,5000).unwrap();
+        assert_eq!(value["gpu"], json!([3, 6, 9, 12]));
+        assert_eq!(value["disk"], json!([11, 22, 33, 44]));
+        assert_eq!(value["docs"], true);
+        assert_eq!(value["font"], 1024 * 1024);
+        assert!(e
+            .eval(
+                "api.gpu.createShaderModule({code:'definitely invalid'})",
+                1000
+            )
+            .is_err());
+        let before = Instant::now();
+        assert!(e.eval("while(true){}", 40).is_err());
+        assert!(before.elapsed() < Duration::from_secs(2));
+        assert_eq!(e.eval("6*7", 1000).unwrap(), 42);
+        e.frame(1.).unwrap();
+        let image = image::load_from_memory(&e.snapshot().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert!(image.pixels().any(|p| p[1] > 100));
+        std::fs::remove_file(".local/test-bytes.bin").unwrap();
+    }
+    #[test]
+    fn sdf_text_draws_pixels_and_only_explicit_actions_emit() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let e = Engine::new(
+            Gpu::headless(960, 640).unwrap(),
+            include_str!("../examples/sdf.js"),
+            tx,
+        )
+        .unwrap();
+        let image = image::load_from_memory(&e.snapshot().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert!(
+            image.pixels().filter(|p| p[0] > 150 && p[1] > 150).count() > 1500,
+            "SDF text should draw visible glyphs"
+        );
+        e.event(json!({"type":"pointerdown","x":0,"y":0})).unwrap();
+        assert!(rx.try_recv().is_err());
+        // Install a tiny local event handler without touching persistent demo state.
+        e.eval(
+            "api.onEvent(e=>{if(e.x===123)api.emit('test',{id:'button'})})",
+            1000,
+        )
+        .unwrap();
+        e.event(json!({"type":"pointerdown","x":123,"y":1}))
+            .unwrap();
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),Notice::Action(v) if v["type"]=="test")
+        );
+    }
+    #[test]
+    fn failed_install_preserves_canvas_and_worker_recovers() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Gpu::headless(64, 64).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let client = spawn(g.device, g.queue, tx);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let reply = client
+            .request("install_renderer", json!({"code":"while(true){}"}))
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(reply["ok"], false);
+        let reply = client
+            .request("get_runtime", json!({}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_ne!(reply["result"]["source"], "while(true){}");
+        client
+            .request(
+                "evaluate_js",
+                json!({"code":"api.onEvent(()=>{while(true){}})"}),
+            )
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        client.input(json!({"type":"pointerdown","x":1,"y":1}));
+        for x in 0..20 {
+            client.input(json!({"type":"pointermove","x":x,"y":0}));
+        }
+        let reply = client
+            .request("get_runtime", json!({}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(reply["result"]["eventsRunning"], false);
+        client
+            .request("shutdown", json!({}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+    }
+}
