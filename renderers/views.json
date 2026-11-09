@@ -1,0 +1,4 @@
+[
+  {"id":"photos","title":"Photos","path":"renderers/photos.js"},
+  {"id":"robot","title":"Quadruped CAD","path":"renderers/robot.js"}
+]

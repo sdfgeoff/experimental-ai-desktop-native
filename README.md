@@ -26,6 +26,12 @@ The built executable is `target/debug/field-native`. The font, JavaScript API, a
 
 The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
 
+## Desktop views
+
+`/load renderers/desktop.js` opens the light desktop shell with a local clock, rounded view panels, and Back/Forward navigation. Photos and Quadruped CAD are registered in `renderers/views.json`. Prepare their local data with `python scripts/index_photos.py` and `python scripts/prepare_robot.py`. View resources and selections stay alive while navigating; history and its cursor are saved with `api.save`. Alt+Left and Alt+Right navigate history. New views register in the same catalog and open through `api.desktop.open(id)`.
+
+Run `target/debug/field-native --render tests/desktop-smoke.js --output .local/desktop-test.png` to verify navigation, forward-history branching, state preservation, input coordinates, and the clock without changing saved history.
+
 ## File-based workflow
 
 1. Edit a normal project file, for example `renderers/desktop.js`, using the agent's shell/editor tools.
