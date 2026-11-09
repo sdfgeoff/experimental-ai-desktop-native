@@ -1,25 +1,30 @@
-// The default desktop: a single shader, no DOM and no text renderer.
+// The original web desktop's five dotted orbits, rendered as native GPU instances.
 const module=api.gpu.createShaderModule({code:`
 struct Screen { size:vec2f, time:f32, pad:f32 }
+struct Dot { @builtin(position) position:vec4f, @location(0) color:vec4f }
 @group(0) @binding(0) var<uniform> screen:Screen;
-@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
-  let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(p[i],0,1);
+@vertex fn vs(@builtin(vertex_index) vertex:u32,@builtin(instance_index) instance:u32)->Dot {
+  let orbit=f32(instance/110u);
+  let sample=f32(instance%110u);
+  let angle=sample/110.0*6.28318530718+screen.time*0.035;
+  let radius=min(screen.size.x*0.28,screen.size.y*0.34)*(0.50+orbit*0.12);
+  let tilt=orbit*0.61;
+  let x=cos(angle)*radius;
+  let y=sin(angle)*radius*0.3;
+  let center=screen.size*0.5+vec2f(x*cos(tilt)-y*sin(tilt),x*sin(tilt)+y*cos(tilt));
+  let corners=array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(0,1),vec2f(1,0),vec2f(1,1));
+  let p=center+corners[vertex]*1.6;
+  var dot:Dot;
+  dot.position=vec4f(p.x/screen.size.x*2-1,1-p.y/screen.size.y*2,0,1);
+  dot.color=select(vec4f(0.22,0.34,0.20,1),vec4f(0.55,0.72,0.4,1),instance/110u==2u);
+  return dot;
 }
-@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
-  let center=screen.size*0.5;var color=vec3f(0.025,0.035,0.033);
-  for(var i=0;i<12;i++) {
-    let a=f32(i)*6.2831853/12.0-screen.time*0.8;
-    let point=center+vec2f(cos(a),sin(a))*28.0;
-    let d=length(p.xy-point);let bright=0.15+0.85*f32(i+1)/12.0;
-    let alpha=1.0-smoothstep(2.6,3.8,d);
-    color=mix(color,vec3f(0.70,0.84,0.54)*bright,alpha);
-  }
-  return vec4f(color,1);
-}`});
+@fragment fn fs(dot:Dot)->@location(0) vec4f { return dot.color; }
+`});
 const uniform=api.gpu.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
 const pipeline=api.gpu.createRenderPipeline({vertex:{module},fragment:{module,targets:[{format:'rgba8unorm'}]}});
 const group=api.gpu.createBindGroup({layout:api.gpu.getBindGroupLayout(pipeline),entries:[{binding:0,resource:{kind:'buffer',id:uniform}}]});
 api.onFrame(({time,width,height})=>{
   api.gpu.writeBuffer(uniform,new Float32Array([width,height,time,0]));
-  api.gpu.submit([{op:'render',attachment:{view:0},commands:[{op:'pipeline',id:pipeline},{op:'group',index:0,id:group},{op:'draw',count:3}]}]);
+  api.gpu.submit([{op:'render',attachment:{view:0,clearValue:[0.063,0.082,0.071,1]},commands:[{op:'pipeline',id:pipeline},{op:'group',index:0,id:group},{op:'draw',count:6,instances:550}]}]);
 });
