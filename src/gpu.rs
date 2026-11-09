@@ -1,6 +1,57 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    future::Future,
+    num::NonZeroU64,
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll, Waker},
+};
+
+type ValidationFuture = Pin<Box<dyn Future<Output = Option<wgpu::Error>>>>;
+struct Validation {
+    operation: String,
+    future: ValidationFuture,
+}
+impl Validation {
+    fn poll(&mut self) -> Poll<Option<wgpu::Error>> {
+        self.future
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+    }
+    fn message(&self, error: wgpu::Error) -> String {
+        format!("GPU validation ({}): {error}", self.operation)
+    }
+}
+
+#[derive(Default)]
+struct Validations(VecDeque<Validation>);
+impl Validations {
+    fn enqueue(&mut self, mut validation: Validation) -> Result<()> {
+        match validation.poll() {
+            Poll::Ready(Some(error)) => bail!("{}", validation.message(error)),
+            Poll::Ready(None) => {}
+            Poll::Pending => self.0.push_back(validation),
+        }
+        Ok(())
+    }
+    fn collect(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        // Poll each selected future once. A slow check must not hold up ready
+        // checks behind it, and a large backlog must not monopolize a frame.
+        for _ in 0..self.0.len().min(256) {
+            let mut validation = self.0.pop_front().unwrap();
+            match validation.poll() {
+                Poll::Ready(Some(error)) => errors.push(validation.message(error)),
+                Poll::Ready(None) => {}
+                Poll::Pending => self.0.push_back(validation),
+            }
+        }
+        errors
+    }
+}
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub struct Target {
@@ -72,6 +123,7 @@ pub struct Gpu {
     pub target: Arc<Target>,
     resources: HashMap<u32, Resource>,
     next: u32,
+    validations: RefCell<Validations>,
 }
 pub fn number(v: &Value, key: &str, default: u64) -> u64 {
     v[key].as_u64().unwrap_or(default)
@@ -141,6 +193,7 @@ impl Gpu {
             target,
             resources: HashMap::new(),
             next: 1,
+            validations: RefCell::new(Validations::default()),
         }
     }
     pub fn headless(width: u32, height: u32) -> Result<Self> {
@@ -180,11 +233,37 @@ impl Gpu {
     pub fn call(&mut self, op: &str, d: Value) -> Result<Value> {
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = self.call_inner(op, &d);
-        let validation = pollster::block_on(self.device.pop_error_scope());
-        if let Some(error) = validation {
-            bail!("GPU validation: {error}");
-        }
+        self.finish_validation(op.into())?;
         result
+    }
+    fn finish_validation(&self, operation: String) -> Result<()> {
+        self.validations.borrow_mut().enqueue(Validation {
+            operation,
+            future: Box::pin(self.device.pop_error_scope()),
+        })
+    }
+    /// Advance validation callbacks without waiting for GPU work to complete.
+    /// Called by the runtime between script callbacks, including while paused.
+    pub fn poll_validation_errors(&self) -> Vec<String> {
+        if self.validations.borrow().0.is_empty() {
+            return Vec::new();
+        }
+        self.device.poll(wgpu::Maintain::Poll);
+        self.validations.borrow_mut().collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn defer_validation_for_test(
+        &self,
+        operation: &str,
+        future: impl Future<Output = Option<wgpu::Error>> + 'static,
+    ) {
+        self.validations
+            .borrow_mut()
+            .enqueue(Validation {
+                operation: operation.into(),
+                future: Box::pin(future),
+            })
+            .unwrap();
     }
     fn call_inner(&mut self, op: &str, d: &Value) -> Result<Value> {
         match op {
@@ -481,9 +560,7 @@ impl Gpu {
             }
             Ok(())
         })();
-        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
-            return Err(anyhow!("GPU validation: {e}"));
-        }
+        self.finish_validation(format!("{op} upload, handle {handle}"))?;
         result
     }
     fn submit(&self, commands: &[Value]) -> Result<()> {
@@ -713,4 +790,68 @@ fn read_mapped(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>> 
     let bytes = buffer.slice(..).get_mapped_range().to_vec();
     buffer.unmap();
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use std::{
+        future::poll_fn,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn pending_checks_never_wait_or_hide_ready_errors() {
+        let mut checks = Validations::default();
+        let ready = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let gate = ready.clone();
+        let count = polls.clone();
+        checks
+            .enqueue(Validation {
+                operation: "slow upload".into(),
+                future: Box::pin(poll_fn(move |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if gate.load(Ordering::Relaxed) {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                })),
+            })
+            .unwrap();
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        let mut first_poll = true;
+        checks
+            .enqueue(Validation {
+                operation: "later upload".into(),
+                future: Box::pin(poll_fn(move |_| {
+                    if first_poll {
+                        first_poll = false;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(wgpu::Error::Validation {
+                        source: Box::new(std::io::Error::other("bad upload")),
+                        description: "bad upload".into(),
+                    }))
+                })),
+            })
+            .unwrap();
+        assert_eq!(
+            checks.collect(),
+            ["GPU validation (later upload): bad upload"]
+        );
+        assert_eq!(
+            polls.load(Ordering::Relaxed),
+            2,
+            "No busy-polling of pending checks"
+        );
+        assert_eq!(checks.0.len(), 1);
+        ready.store(true, Ordering::Relaxed);
+        assert!(checks.collect().is_empty());
+        assert!(
+            checks.0.is_empty(),
+            "Completed checks release their futures"
+        );
+    }
 }

@@ -349,6 +349,10 @@ impl Engine {
         engine.eval_named(API, "field:api.js", 3000)?;
         engine.run_script(script, 5000)?;
         engine.frame(0.)?;
+        let errors = engine.gpu.borrow().poll_validation_errors();
+        if !errors.is_empty() {
+            return Err(anyhow!(errors.join("\n")));
+        }
         Ok(engine)
     }
     pub fn eval(&self, code: &str, budget: u64) -> Result<Value> {
@@ -410,6 +414,20 @@ impl Engine {
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         self.gpu.borrow().snapshot()
+    }
+    fn poll_gpu_validation(&mut self, output: &Output) {
+        let errors = self.gpu.borrow().poll_validation_errors();
+        if !errors.is_empty() {
+            // A genuinely invalid renderer pauses through the usual recovery
+            // path. Pending successful validations never stop animation/input.
+            self.running = false;
+            for error in errors {
+                output.send(Notice::Error(format!(
+                    "Renderer paused: {error} [{}]",
+                    self.source_path
+                )));
+            }
+        }
     }
 }
 
@@ -569,6 +587,7 @@ fn spawn_with_session(
                     notice.send(Notice::Error(format!("Renderer paused: {e}")));
                 }
             }
+            engine.borrow_mut().poll_gpu_validation(&notice);
             std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
         }
     });
@@ -615,6 +634,66 @@ mod tests {
         assert!(rx.try_recv().is_err());
         output.log("warn", "warning");
         assert!(matches!(rx.recv().unwrap(), Notice::Log(_)));
+    }
+    #[test]
+    fn delayed_validation_keeps_callbacks_running_and_reports_errors_once() {
+        use std::{future::poll_fn, sync::atomic::AtomicBool, task::Poll};
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let output = Output::from(tx);
+        let mut e = Engine::new(
+            Gpu::headless(64, 64).unwrap(),
+            "api.state.frames=0;api.state.inputs=0;api.onFrame(()=>api.state.frames++);api.onEvent(()=>api.state.inputs++);",
+            output.clone(),
+        ).unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let gate = ready.clone();
+        e.gpu.borrow().defer_validation_for_test(
+            "buffer upload, handle 123",
+            poll_fn(move |_| {
+                if !gate.load(Ordering::Relaxed) {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Some(wgpu::Error::Validation {
+                    source: Box::new(std::io::Error::other("late validation failure")),
+                    description: "late validation failure".into(),
+                }))
+            }),
+        );
+        for i in 0..10 {
+            e.frame(i as f64).unwrap();
+            e.event(json!({"type":"pointermove","x":i,"y":0})).unwrap();
+            e.poll_gpu_validation(&output);
+        }
+        assert!(e.running, "Pending validation must not pause animation");
+        assert_eq!(
+            e.eval("[api.state.frames,api.state.inputs]", 100).unwrap(),
+            json!([11, 10])
+        );
+        assert!(rx.try_recv().is_err());
+        ready.store(true, Ordering::Relaxed);
+        e.poll_gpu_validation(&output);
+        assert!(
+            !e.running,
+            "A confirmed invalid renderer uses normal recovery"
+        );
+        let Notice::Error(message) = rx.try_recv().unwrap() else {
+            panic!("Expected error notice")
+        };
+        assert!(message.contains("GPU validation (buffer upload, handle 123)"));
+        assert!(message.contains("late validation failure"));
+        assert!(message.contains(&e.source_path));
+        // Polling continues while paused, without repeating already reported errors.
+        e.poll_gpu_validation(&output);
+        assert!(rx.try_recv().is_err());
+        let console = output.read_console(&json!({}));
+        assert_eq!(console["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(console["entries"][0]["message"], message);
+        assert_eq!(
+            e.eval("6*7", 100).unwrap(),
+            42,
+            "Tools remain usable after a GPU error"
+        );
     }
     #[test]
     fn gpu_compute_binary_files_and_error_recovery() {

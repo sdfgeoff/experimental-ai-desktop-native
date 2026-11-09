@@ -7,11 +7,13 @@ globalThis.GPUBufferUsage = Object.freeze({MAP_READ:1,MAP_WRITE:2,COPY_SRC:4,COP
 globalThis.GPUTextureUsage = Object.freeze({COPY_SRC:1,COPY_DST:2,TEXTURE_BINDING:4,STORAGE_BINDING:8,RENDER_ATTACHMENT:16});
 let frameHandler=null, eventHandler=null;
 const gpu = {
+  // GPU work is queued without waiting for validation. Errors available now throw;
+  // deferred validation errors are reported in the virtual console by the host.
   createBuffer(d) { /* {size,usage}: returns numeric resource handle. Sizes rounded to 4 bytes. */ return call('buffer',d); },
   createTexture(d) { /* {size:[width,height],format:'rgba8unorm'|'r8unorm'|'rgba16float'|'depth24plus'|'depth32float',usage}. One 2D layer, one mip. */ return call('texture',d); },
   createView(texture) { /* Create a texture view. Handle 0 always means the current canvas view. */ return call('view',{texture}); },
   createSampler(d={}) { /* {magFilter:'linear'|'nearest'}, clamped edges. */ return call('sampler',d); },
-  createShaderModule(d) { /* {code:WGSL}. Shader errors throw. No GLSL/WebGL compatibility. */ return call('shader',d); },
+  createShaderModule(d) { /* {code:WGSL}. Immediate shader errors throw; deferred validation errors go to the console. No GLSL/WebGL compatibility. */ return call('shader',d); },
   createRenderPipeline(d) { /* WebGPU-shaped descriptor with numeric module handles. vertex:{module,entryPoint,buffers:[{arrayStride,stepMode,attributes:[{format,offset,shaderLocation}]}]}, fragment:{module,entryPoint,targets:[{format:'rgba8unorm',blend:true}]}, primitive:{topology,cullMode}, optional depthStencil:{format,depthWriteEnabled,depthCompare}. Auto layout; one color attachment. */ return call('renderPipeline',d); },
   createComputePipeline(d) { /* {compute:{module,entryPoint:'main'}}. Auto layout. */ return call('computePipeline',d); },
   getBindGroupLayout(pipeline,index=0,kind='render') { /* kind='render'|'compute'; derives layout from pipeline. */ return call('layout',{pipeline,index,kind}); },
