@@ -40,21 +40,11 @@ impl App {
         let runtime = runtime::spawn(render.device.clone(), render.queue.clone(), tx);
         let (tx, agent_events) = crossbeam_channel::unbounded();
         let agent = agent::spawn(runtime.clone(), tx);
-        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals.panel_fill = Color32::from_rgb(239, 245, 248);
-        style.visuals.window_fill = Color32::from_rgb(255, 255, 255);
+        style.visuals.panel_fill = Color32::from_rgb(15, 21, 18);
+        style.visuals.window_fill = Color32::from_rgb(20, 27, 23);
         style.spacing.item_spacing = egui::vec2(10., 8.);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(14);
-        for widget in [
-            &mut style.visuals.widgets.noninteractive,
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-            &mut style.visuals.widgets.open,
-        ] {
-            widget.corner_radius = egui::CornerRadius::same(10);
-        }
         cc.egui_ctx.set_style(style);
         let mut app = Self {
             runtime,
@@ -276,13 +266,13 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("prompt")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(239, 245, 248))
+                    .fill(Color32::from_rgb(15, 21, 18))
                     .inner_margin(12.),
             )
             .show(ctx, |ui| {
                 if !self.error.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(174, 43, 47), &self.error);
+                        ui.colored_label(Color32::LIGHT_RED, &self.error);
                         if ui.small_button("×").clicked() {
                             self.error.clear();
                         }
@@ -291,7 +281,7 @@ impl eframe::App for App {
                 if !self.connected && self.submitted && !self.busy {
                     ui.label(
                         RichText::new("Codex disconnected — submit to reconnect")
-                            .color(Color32::from_rgb(130, 90, 20)),
+                            .color(Color32::YELLOW),
                     );
                 }
                 if !self.response.is_empty() {
@@ -318,7 +308,7 @@ impl eframe::App for App {
                 }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(232, 238, 242)))
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let scale = ctx.pixels_per_point();
