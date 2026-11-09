@@ -10,6 +10,8 @@ eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "de
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 pollster = "0.4"
 rquickjs = { version = "0.14", features = ["array-buffer"] }
+schemars = { version = "1.2.3", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 ureq = "2.12"
 wgpu = "24.0.5"
@@ -21,3 +23,6 @@ incremental = false
 [profile.test]
 debug = 0
 incremental = false
+
+[dev-dependencies]
+jsonschema = { version = "0.61.0", default-features = false }

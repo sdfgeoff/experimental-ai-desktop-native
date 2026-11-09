@@ -78,6 +78,28 @@ Raw pointer, wheel, keyboard, text, and resize events go to the local handler. I
 
 Codex threads use `danger-full-access` and `approvalPolicy: never`, as requested. Native file reads/writes use ordinary process permissions, with no workspace jail. This is an application under your existing window manager, not a compositor or a getty session.
 
+## Implementing tools
+
+Model tools live in [`src/tools/`](src/tools/), with one file per tool. Each file defines its parameter type, a context object holding the capabilities it needs, a typed result, and `impl Tool<Parameters> for Context`:
+
+```rust
+trait Tool<I: DeserializeOwned + JsonSchema> {
+    const NAME: &'static str;
+    const DESCRIPTION: &'static str;
+    type Output: Serialize;
+    fn execute(&mut self, params: I) -> Result<Self::Output>;
+}
+```
+
+1. Derive `Deserialize` and `schemars::JsonSchema` on parameters. Use field documentation for schema descriptions and `#[serde(deny_unknown_fields)]` for object inputs. Semantic value types, such as the console page size, enforce bounds during deserialization and expose the same bounds in their schema.
+2. The context object owns its configured handles; there is no global context argument. Worker-local mutable state uses shared `Rc<RefCell<_>>` handles where needed. Generic input parameters allow a context type to implement several tools with different inputs, names, and outputs.
+3. Add the context/input pair to the `tool_set!` list in [`src/tools/mod.rs`](src/tools/mod.rs), then construct that context in the runtime worker. This list produces model definitions, allowed names, and executable registrations. Schemars generates input schemas using the deserialization contract.
+4. A small erased adapter handles JSON deserialization/serialization at the registry boundary. Tool implementations receive typed inputs, and each associated output must implement `Serialize`. Only genuinely dynamic JavaScript values and raw events remain JSON values.
+
+The model interface keeps the same five tool names. `evaluate_js` uses a typed untagged enum so both the generated schema and deserializer require exactly one of `path` or `code`. Host-only input, capture, resume, and shutdown use a separate Rust command enum and are never advertised as model tools.
+
+Contract tests validate representative inputs against both the generated JSON Schema and the actual deserializer. Registry tests also exercise multiple tool implementations sharing one context and confirm that the same configured context can serve repeated calls.
+
 ## Runtime layout and recovery
 
 ```text

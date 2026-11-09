@@ -3,6 +3,7 @@ mod app;
 mod console;
 mod gpu;
 mod runtime;
+mod tools;
 use anyhow::{Context, Result};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -118,7 +119,7 @@ fn agent_smoke() -> Result<()> {
     })();
     let _ = agent.tx.send(agent::CommandIn::Shutdown);
     let _ = runtime
-        .request("shutdown", serde_json::json!({}))
+        .host(runtime::HostCommand::Shutdown)
         .recv_timeout(Duration::from_secs(3));
     result
 }

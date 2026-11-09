@@ -1,6 +1,7 @@
 use crate::{
     console::Console,
     gpu::{Gpu, Target},
+    tools::{EvaluateJs, GetRuntime, InstallRenderer, ReadConsole, ReadEvents, ToolSet},
 };
 use anyhow::{anyhow, Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
@@ -34,7 +35,7 @@ pub enum Notice {
 #[derive(Clone)]
 pub struct Output {
     notice: Sender<Notice>,
-    console: Arc<Mutex<Console>>,
+    pub(crate) console: Arc<Mutex<Console>>,
 }
 impl From<Sender<Notice>> for Output {
     fn from(notice: Sender<Notice>) -> Self {
@@ -45,7 +46,7 @@ impl From<Sender<Notice>> for Output {
     }
 }
 impl Output {
-    fn send(&self, notice: Notice) {
+    pub(crate) fn send(&self, notice: Notice) {
         if let Notice::Error(message) = &notice {
             self.console.lock().unwrap().record("error", message);
         }
@@ -72,24 +73,39 @@ pub struct Client {
     pub tx: Sender<Request>,
 }
 pub struct Request {
-    pub op: String,
-    pub args: Value,
+    pub command: Command,
     pub reply: Sender<Value>,
 }
+pub enum Command {
+    Tool { name: String, args: Value },
+    Host(HostCommand),
+}
+pub enum HostCommand {
+    Event(Value),
+    Capture(PathBuf),
+    Resume,
+    Shutdown,
+}
 impl Client {
-    pub fn request(&self, op: &str, args: Value) -> Receiver<Value> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let _ = self.tx.send(Request {
-            op: op.into(),
+    pub fn request(&self, name: &str, args: Value) -> Receiver<Value> {
+        self.send(Command::Tool {
+            name: name.into(),
             args,
-            reply: tx,
-        });
+        })
+    }
+    pub fn host(&self, command: HostCommand) -> Receiver<Value> {
+        self.send(Command::Host(command))
+    }
+    fn send(&self, command: Command) -> Receiver<Value> {
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        let _ = self.tx.send(Request { command, reply });
         rx
     }
     pub fn input(&self, event: Value) {
-        let _ = self.request("event", event);
+        let _ = self.host(HostCommand::Event(event));
     }
 }
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,14 +180,7 @@ impl Script {
             code,
         })
     }
-    fn from_args(args: &Value) -> Result<Self> {
-        anyhow::ensure!(
-            args.get("code").is_none(),
-            "install_renderer accepts a file path; write code to disk first"
-        );
-        Self::read(args["path"].as_str().context("path is required")?)
-    }
-    fn save(&self, session: &Path) -> Result<()> {
+    pub(crate) fn save(&self, session: &Path) -> Result<()> {
         let pending = session.with_extension("json.next");
         write_file(
             pending.to_str().context("Session path must be UTF-8")?,
@@ -222,7 +231,7 @@ pub struct Engine {
     pub source: String,
     pub source_path: String,
     pub running: bool,
-    events_running: bool,
+    pub(crate) events_running: bool,
 }
 impl Engine {
     #[cfg(test)]
@@ -294,7 +303,7 @@ impl Engine {
     pub fn eval(&self, code: &str, budget: u64) -> Result<Value> {
         self.eval_named(code, "<evaluate_js>", budget)
     }
-    fn run_script(&self, script: &Script, budget: u64) -> Result<Value> {
+    pub(crate) fn run_script(&self, script: &Script, budget: u64) -> Result<Value> {
         // No leading newline: source line numbers remain the same inside the async wrapper.
         self.eval_named(
             &format!("(async()=>{{{}\n}})()", script.code),
@@ -372,7 +381,7 @@ fn spawn_with_session(
                 notice.clone(),
             )
         };
-        let mut engine = match Script::restore(&session).and_then(|script| create(&script)) {
+        let engine = match Script::restore(&session).and_then(|script| create(&script)) {
             Ok(engine) => engine,
             Err(error) => {
                 notice.send(Notice::Error(format!("Saved renderer: {error}")));
@@ -389,8 +398,32 @@ fn spawn_with_session(
             }
         };
         notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
+        let engine = Rc::new(RefCell::new(engine));
+        let events = Rc::new(RefCell::new(Vec::<Value>::new()));
+        let mut registry = ToolSet {
+            install: InstallRenderer {
+                engine: engine.clone(),
+                device: device.clone(),
+                queue: queue.clone(),
+                session,
+                output: notice.clone(),
+            },
+            evaluate: EvaluateJs {
+                engine: engine.clone(),
+            },
+            inspect: GetRuntime {
+                engine: engine.clone(),
+                events: events.clone(),
+            },
+            console: ReadConsole {
+                console: notice.console.clone(),
+            },
+            events: ReadEvents {
+                events: events.clone(),
+            },
+        }
+        .into_registry();
         let start = Instant::now();
-        let mut events = Vec::<Value>::new();
         loop {
             let tick = Instant::now();
             for _ in 0..128 {
@@ -399,65 +432,42 @@ fn spawn_with_session(
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return,
                 };
-                if request.op == "shutdown" {
+                if matches!(&request.command, Command::Host(HostCommand::Shutdown)) {
+                    drop(registry);
                     drop(engine);
                     drop(device);
                     drop(queue);
                     let _ = request.reply.send(json!({"ok":true,"result":null}));
                     return;
                 }
+                let tool_name = match &request.command {
+                    Command::Tool { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
                 let result = (|| -> Result<Value> {
-                    match request.op.as_str() {
-                        "install_renderer" => {
-                            let script = Script::from_args(&request.args)?;
-                            let (w, h) = {
-                                let g = engine.gpu.borrow();
-                                (g.target.width, g.target.height)
-                            };
-                            // Read once and test the exact bytes that will be saved and activated.
-                            let candidate = Engine::from_script(
-                                Gpu::new(device.clone(), queue.clone(), w, h),
-                                &script,
-                                notice.clone(),
+                    match request.command {
+                        Command::Tool { name, args } => registry.execute(&name, args),
+                        Command::Host(HostCommand::Capture(path)) => {
+                            write_file(
+                                path.to_str().context("Capture path must be UTF-8")?,
+                                &engine.borrow().snapshot()?,
                             )?;
-                            script.save(&session)?;
-                            engine = candidate;
-                            notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
-                            Ok(json!({"installed":true,"path":script.path,"width":w,"height":h}))
-                        }
-                        "evaluate_js" => {
-                            let script = match (request.args.get("path"), request.args.get("code"))
-                            {
-                                (Some(Value::String(path)), None) => Script::read(path)?,
-                                (None, Some(Value::String(code))) => Script {
-                                    path: "<evaluate_js>".into(),
-                                    code: code.clone(),
-                                },
-                                _ => anyhow::bail!("Provide exactly one of path or code"),
-                            };
-                            engine.run_script(&script, 5000)
-                        }
-                        "get_runtime" => Ok(
-                            json!({"width":engine.gpu.borrow().target.width,"height":engine.gpu.borrow().target.height,"running":engine.running,"eventsRunning":engine.events_running,"state":engine.eval("api.state",500).unwrap_or(Value::Null),"source":engine.source,"sourcePath":engine.source_path,"events":events,"apiSource":"js/api.js","backend":"native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically"}),
-                        ),
-                        "read_events" => Ok(json!(std::mem::take(&mut events))),
-                        "read_console" => Ok(notice.read_console(&request.args)),
-                        "capture_screen" => {
-                            let path = request.args["path"].as_str().unwrap_or(".local/canvas.png");
-                            write_file(path, &engine.snapshot()?)?;
                             Ok(json!({"path":path}))
                         }
-                        "event" => {
-                            let event = request.args;
+                        Command::Host(HostCommand::Event(event)) => {
+                            let mut engine = engine.borrow_mut();
                             if event["type"] == "resize" {
                                 let w = event["width"].as_u64().unwrap_or(1) as u32;
                                 let h = event["height"].as_u64().unwrap_or(1) as u32;
                                 engine.gpu.borrow_mut().resize(w, h);
                                 notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
                             }
-                            events.push(event.clone());
-                            if events.len() > 128 {
-                                events.remove(0);
+                            {
+                                let mut events = events.borrow_mut();
+                                events.push(event.clone());
+                                if events.len() > 128 {
+                                    events.remove(0);
+                                }
                             }
                             // Keep host dimensions current even when a broken input callback is paused.
                             if engine.events_running {
@@ -479,28 +489,32 @@ fn spawn_with_session(
                             }
                             Ok(Value::Null)
                         }
-                        "resume" => {
+                        Command::Host(HostCommand::Resume) => {
+                            let mut engine = engine.borrow_mut();
                             engine.running = true;
                             engine.events_running = true;
                             Ok(Value::Null)
                         }
-                        _ => Err(anyhow!("Unknown runtime command: {}", request.op)),
+                        Command::Host(HostCommand::Shutdown) => {
+                            unreachable!("Shutdown is handled before dispatch")
+                        }
                     }
                 })();
                 let answer = match result {
                     Ok(v) => json!({"ok":true,"result":v}),
                     Err(e) => {
-                        if ["install_renderer", "evaluate_js"].contains(&request.op.as_str()) {
-                            notice.send(Notice::Error(format!("{} failed: {e}", request.op)));
+                        if let Some(name) = tool_name {
+                            notice.send(Notice::Error(format!("{name} failed: {e:#}")));
                         }
-                        json!({"ok":false,"error":e.to_string()})
+                        json!({"ok":false,"error":format!("{e:#}")})
                     }
                 };
                 let _ = request.reply.send(answer);
             }
-            if engine.running {
-                if let Err(e) = engine.frame(start.elapsed().as_secs_f64()) {
-                    engine.running = false;
+            if engine.borrow().running {
+                let frame = engine.borrow().frame(start.elapsed().as_secs_f64());
+                if let Err(e) = frame {
+                    engine.borrow_mut().running = false;
                     notice.send(Notice::Error(format!("Renderer paused: {e}")));
                 }
             }
@@ -716,7 +730,7 @@ mod tests {
             .unwrap();
         assert_eq!(from_js["result"]["entries"][0], entries[0]);
         client
-            .request("shutdown", json!({}))
+            .host(HostCommand::Shutdown)
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
     }
@@ -814,7 +828,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(call("evaluate_js", json!({"path":eval_path}))["ok"], true);
-        call("event", json!({"type":"pointerdown","x":1,"y":1}));
+        client
+            .host(HostCommand::Event(
+                json!({"type":"pointerdown","x":1,"y":1}),
+            ))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
         let console = call("read_console", json!({}));
         assert!(
             console["result"]["entries"]
@@ -845,7 +864,10 @@ mod tests {
             )["ok"],
             false
         );
-        call("shutdown", json!({}));
+        client
+            .host(HostCommand::Shutdown)
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
         // Reopening the saved session uses the last successful bytes, even with a broken file on disk.
         let g = Gpu::headless(64, 64).unwrap();
         let (tx, _) = crossbeam_channel::unbounded();
@@ -857,7 +879,7 @@ mod tests {
         assert_eq!(status["result"]["state"]["fileCounter"], 10);
         assert_eq!(status["result"]["sourcePath"], absolute);
         client
-            .request("shutdown", json!({}))
+            .host(HostCommand::Shutdown)
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
     }

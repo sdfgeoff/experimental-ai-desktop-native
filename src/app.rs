@@ -1,6 +1,6 @@
 use crate::{
     agent::{self, CommandIn},
-    runtime::{self, Notice},
+    runtime::{self, HostCommand, Notice},
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Color32, Key, RichText, TextEdit};
@@ -76,6 +76,9 @@ impl App {
     fn request(&mut self, op: &str, args: Value) {
         self.pending.push(self.runtime.request(op, args));
     }
+    fn request_host(&mut self, command: HostCommand) {
+        self.pending.push(self.runtime.host(command));
+    }
     fn install_builtin(&mut self, name: &str) {
         match runtime::builtin_path(name) {
             Ok(path) => self.request("install_renderer", json!({"path":path})),
@@ -105,8 +108,8 @@ impl App {
             "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.install_builtin("dots");self.response.clear();self.error.clear();},
             "/inspect"=>{self.inspector = !self.inspector;self.request("get_runtime",json!({}));},
             "/sdf"=>self.install_builtin("sdf"),
-            "/resume"=>self.request("resume",json!({})),
-            "/capture"=>self.request("capture_screen",json!({})),
+            "/resume"=>self.request_host(HostCommand::Resume),
+            "/capture"=>self.request_host(HostCommand::Capture(".local/canvas.png".into())),
             "/help"=>self.response="/new  /reset  /inspect  /sdf  /resume  /capture  /load PATH\nEnter to submit or steer; Shift+Enter for a newline.".into(),
             _ if text.starts_with("/load ")=>self.request("install_renderer",json!({"path":text[6..].trim()})),
             _=>{if !self.busy{self.response.clear();}self.error.clear();self.submitted=true;let _=self.agent.tx.send(CommandIn::Submit(text));},
@@ -346,7 +349,7 @@ impl eframe::App for App {
                             self.save_and_reload();
                         }
                         if ui.button("Resume").clicked() {
-                            self.request("resume", json!({}));
+                            self.request_host(HostCommand::Resume);
                         }
                     });
                     ui.horizontal(|ui| {
@@ -380,7 +383,7 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.agent.tx.send(CommandIn::Shutdown);
-        let _ = self.runtime.request("shutdown", json!({}));
+        let _ = self.runtime.host(HostCommand::Shutdown);
     }
 }
 

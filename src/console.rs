@@ -1,12 +1,29 @@
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 256;
 const MESSAGE_LIMIT: usize = 8192;
 
+#[derive(Clone, Serialize)]
+pub struct ConsoleEntry {
+    pub id: u64,
+    pub timestamp: u64,
+    pub level: String,
+    pub message: String,
+    pub message_truncated: bool,
+}
+#[derive(Serialize)]
+pub struct ConsolePage {
+    pub entries: Vec<ConsoleEntry>,
+    pub next_id: u64,
+    pub latest_id: u64,
+    pub oldest_id: u64,
+    pub history_truncated: bool,
+}
 #[derive(Default)]
 pub struct Console {
-    entries: VecDeque<Value>,
+    entries: VecDeque<ConsoleEntry>,
     serial: u64,
 }
 impl Console {
@@ -17,33 +34,45 @@ impl Console {
             .nth(MESSAGE_LIMIT)
             .map(|(i, _)| i)
             .unwrap_or(message.len());
-        self.entries.push_back(json!({
-            "id":self.serial,
-            "timestamp":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            "level":level,"message":&message[..end],"message_truncated":end<message.len()
-        }));
+        self.entries.push_back(ConsoleEntry {
+            id: self.serial,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            level: level.into(),
+            message: message[..end].into(),
+            message_truncated: end < message.len(),
+        });
         if self.entries.len() > CAPACITY {
             self.entries.pop_front();
         }
     }
     pub fn read(&self, after_id: u64, limit: usize) -> Value {
+        serde_json::to_value(self.page(after_id, limit))
+            .expect("Console contains only JSON-serializable data")
+    }
+    pub fn page(&self, after_id: u64, limit: usize) -> ConsolePage {
         let entries: Vec<_> = self
             .entries
             .iter()
-            .filter(|e| e["id"].as_u64().unwrap_or(0) > after_id)
+            .filter(|e| e.id > after_id)
             .take(limit.clamp(1, CAPACITY))
             .cloned()
             .collect();
-        let oldest = self
+        let oldest_id = self
             .entries
             .front()
-            .and_then(|e| e["id"].as_u64())
+            .map(|e| e.id)
             .unwrap_or(self.serial + 1);
-        let next = entries
-            .last()
-            .and_then(|e| e["id"].as_u64())
-            .unwrap_or(after_id);
-        json!({"entries":entries,"next_id":next,"latest_id":self.serial,"oldest_id":oldest,"history_truncated":after_id.saturating_add(1)<oldest})
+        let next_id = entries.last().map(|e| e.id).unwrap_or(after_id);
+        ConsolePage {
+            entries,
+            next_id,
+            latest_id: self.serial,
+            oldest_id,
+            history_truncated: after_id.saturating_add(1) < oldest_id,
+        }
     }
 }
 #[cfg(test)]
