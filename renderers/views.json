@@ -13,5 +13,10 @@
     "id": "jetting",
     "title": "Jetting",
     "path": "renderers/jetting.js"
+  },
+  {
+    "id": "editor",
+    "title": "Files",
+    "path": "renderers/editor.js"
   }
 ]

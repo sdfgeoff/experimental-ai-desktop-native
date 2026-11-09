@@ -28,7 +28,9 @@ The last successful renderer is saved as a source snapshot and original filename
 
 ## Desktop views
 
-`/load renderers/desktop.js` opens the light desktop shell with a local clock, rounded view panels, and Back/Forward navigation. Photos and Quadruped CAD are registered in `renderers/views.json`. Prepare their local data with `python scripts/index_photos.py` and `python scripts/prepare_robot.py`. View resources and selections stay alive while navigating; history and its cursor are saved with `api.save`. Alt+Left and Alt+Right navigate history. New views register in the same catalog and open through `api.desktop.open(id)`.
+`/load renderers/desktop.js` opens the light desktop shell with a local clock, rounded view panels, and Back/Forward navigation. Photos, Quadruped CAD, Jetting, and Files are registered in `renderers/views.json`. Prepare their local data with `python scripts/index_photos.py` and `python scripts/prepare_robot.py`. View resources and selections stay alive while navigating; history and its cursor are saved with `api.save`. Alt+Left and Alt+Right navigate history. New views register in the same catalog and open through `api.desktop.open(id)`.
+
+The Files view starts at Field's project tree. Select a file, click the text to place the caret, and type. Ctrl+S saves, Ctrl+F finds, Ctrl+Z undoes, and Ctrl+Y redoes. Shift+arrows or dragging select text. The path field opens a folder on Enter; Ctrl+A clears that field for replacement. Open buffers and recovery drafts persist under `.local/editor-session.json`; originals change only through Save. A disk-change check prevents silently overwriting external edits. Clipboard integration is not exposed by the current native input API. The desktop shell submits GPU frames only when its content, navigation, size, or minute clock changes; Field's native repaint loop is separate.
 
 Run `target/debug/field-native --render tests/desktop-smoke.js --output .local/desktop-test.png` to verify navigation, forward-history branching, state preservation, input coordinates, and the clock without changing saved history.
 
@@ -107,3 +109,5 @@ cargo test --locked
 Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
 `--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.
+
+Editor checks: `node tests/editor-model.cjs` and `target/debug/field-native --render tests/editor-smoke.js --output .local/editor-test.png`. The integration check uses a dedicated scratch file and isolates draft recovery from the user's session.

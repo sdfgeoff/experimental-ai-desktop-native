@@ -1,14 +1,15 @@
 // Run with: target/debug/field-native --render tests/desktop-smoke.js --output .local/desktop-test.png
 // Use memory-only persistence so verification does not alter the user's history.
-let desktopFrame,desktopEvent;
-const desktopApi={...api,state:{desktop:{history:['photos','robot'],cursor:1}},save(state){this.state=state;},onFrame(fn){desktopFrame=fn;},onEvent(fn){desktopEvent=fn;}};
+let desktopFrame,desktopEvent,submissions=0;
+const countedGpu={...api.gpu,submit(commands){submissions++;api.gpu.submit(commands);}};
+const desktopApi={...api,gpu:countedGpu,state:{desktop:{history:['photos','robot'],cursor:1}},save(state){this.state=state;},onFrame(fn){desktopFrame=fn;},onEvent(fn){desktopEvent=fn;}};
 new Function('api',api.files.text('renderers/desktop.js'))(desktopApi);
 const desktop=desktopApi.desktop;
 function check(condition,message){if(!condition)throw Error(message);}
 function frame(){desktopFrame({width:960,height:640,delta:0.016,time:1});}
 function click(x,y){desktopEvent({type:'pointerdown',button:0,x,y});desktopEvent({type:'pointerup',button:0,x,y});}
 check(desktop.inspect().current==='robot','Start on latest view');
-frame();
+frame();const beforeIdle=submissions;frame();check(submissions===beforeIdle,'Static desktop submits no idle GPU frames');
 desktopEvent({type:'pointerdown',button:0,x:700,y:400});
 desktopEvent({type:'pointermove',x:740,y:420});
 desktopEvent({type:'pointerup',button:0,x:740,y:420});

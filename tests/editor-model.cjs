@@ -1,0 +1,14 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const TextDocument=vm.runInNewContext(fs.readFileSync('renderers/editor-model.js','utf8')+';TextDocument;');
+const d=new TextDocument('test.rs','fn main() {\n    hello();\n}\n');
+d.move(d.index(1,4));d.insert('world_');assert.equal(d.lines.strings[1],'    world_hello();');assert(d.dirty);
+d.undo();assert(!d.dirty);d.redo();assert.equal(d.lines.strings[1],'    world_hello();');
+d.anchor=d.index(1,4);d.caret=d.index(1,10);d.insert('test_');assert.equal(d.lines.strings[1],'    test_hello();');
+d.move(d.index(1,8));d.newline();assert.equal(d.lines.strings[2],'    _hello();');d.undo();
+d.move(d.index(1,8));d.verticalMove(-1);d.verticalMove(1);assert.equal(d.location().column,8);
+d.move(0);assert(d.find('HELLO'));assert.equal(d.text.slice(...d.range),'hello');assert(d.find('hello',true));assert.equal(d.text.slice(...d.range),'hello');
+d.move(0);d.horizontalMove(-1);assert.equal(d.caret,0);d.move(d.text.length);d.horizontalMove(1);assert.equal(d.caret,d.text.length);
+const unicode=new TextDocument('unicode','a😀b');unicode.move(3);unicode.erase();assert.equal(unicode.text,'ab');unicode.undo();unicode.move(1);unicode.erase(false);assert.equal(unicode.text,'ab');
+const f=new TextDocument('search','abc abc');f.move(0);f.find('abc',true);assert.equal(f.anchor,4);
+const selection=new TextDocument('selection','first\nsecond');selection.anchor=2;selection.caret=9;selection.insert('X');assert.equal(selection.text,'fiXond');selection.undo();assert.equal(selection.text,'first\nsecond');
+console.log('Editor model checks passed');

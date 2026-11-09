@@ -6,7 +6,7 @@ const saved=api.state.desktop;
 let history=saved?.history?.filter(id=>definitions.some(d=>d.id===id))||definitions.map(d=>d.id);
 if(!history.length)history=definitions.map(d=>d.id);
 let cursor=Math.min(saved?.cursor??history.length-1,history.length-1);
-let width=api.width,height=api.height,texture=null,viewTarget=null,contentGroup=null,lastClock='',buttons=[];
+let width=api.width,height=api.height,texture=null,viewTarget=null,contentGroup=null,lastClock='',buttons=[],shellDirty=true,contentDirty=true;
 let contentW=width-24,contentH=height-92;
 // Horizontal strips approximate circular corners without extra pipelines.
 function roundedRect(quad,x,y,w,h,c,r=12){
@@ -15,13 +15,13 @@ function roundedRect(quad,x,y,w,h,c,r=12){
 }
 function current(){return history[cursor];}
 function persist(){api.save({...api.state,desktop:{history,cursor}});}
-function activate(){const v=getView(current());v.event?.({type:'resize',width:contentW,height:contentH});}
+function activate(){shellDirty=true;const v=getView(current());v.event?.({type:'resize',width:contentW,height:contentH});}
 function navigate(delta){const next=cursor+delta;if(next<0||next>=history.length)return;cursor=next;persist();activate();}
 function open(id){if(!definitions.some(d=>d.id===id)||id===current())return;history=history.slice(0,cursor+1);history.push(id);cursor++;persist();activate();}
 function getView(id){
  if(views.has(id))return views.get(id);
  const def=definitions.find(d=>d.id===id),v={frame:null,event:null};
- const viewGpu={...gpu,submit(passes){gpu.submit(passes.map(pass=>pass.op==='render'?{...pass,attachment:{...pass.attachment,view:pass.attachment?.view===0?viewTarget:pass.attachment?.view}}:pass));}};
+ const viewGpu={...gpu,submit(passes){contentDirty=true;gpu.submit(passes.map(pass=>pass.op==='render'?{...pass,attachment:{...pass.attachment,view:pass.attachment?.view===0?viewTarget:pass.attachment?.view}}:pass));}};
  const viewApi={...api,gpu:viewGpu,roundedRect,onFrame(fn){v.frame=fn;},onEvent(fn){v.event=fn;}};
  Object.defineProperties(viewApi,{width:{get:()=>contentW},height:{get:()=>contentH}});
  new Function('api',api.files.text(def.path))(viewApi);v.api=viewApi;views.set(id,v);return v;
@@ -59,7 +59,8 @@ api.onFrame(frame=>{
  if(frame.width!==width||frame.height!==height)resize(frame.width,frame.height);
  getView(current()).frame?.({...frame,width:contentW,height:contentH});
  const now=new Date(),clock=String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
- lastClock=clock;
+ if(!shellDirty&&!contentDirty&&clock===lastClock)return;
+ lastClock=clock;shellDirty=false;contentDirty=false;
  const data=[];buttons=[];
  function quad(x,y,w,h,u,v,uw,vh,c){for(const [a,b] of [[0,0],[1,0],[0,1],[0,1],[1,0],[1,1]])data.push(x+a*w,y+b*h,u+a*uw,v+b*vh,c[0],c[1],c[2],c[3]);}
  function rect(x,y,w,h,c,r=12){roundedRect(quad,x,y,w,h,c,r);}
@@ -76,4 +77,4 @@ api.onFrame(frame=>{
  gpu.submit([{op:'render',attachment:{view:0,clearValue:[0.91,0.935,0.95,1]},commands:[{op:'vertex',slot:0,id:vertices},{op:'pipeline',id:ui},{op:'group',index:0,id:uiGroup},{op:'draw',count:uiCount},{op:'pipeline',id:content},{op:'group',index:0,id:contentGroup},{op:'draw',count:6,firstVertex:uiCount}]}]);
 });
 resize(width,height);
-api.desktop={back:()=>navigate(-1),forward:()=>navigate(1),open,inspect:()=>({current:current(),history:[...history],cursor,clock:lastClock,loaded:[...views.keys()],viewStates:Object.fromEntries([...views].map(([id,v])=>[id,v.api.robotViewer?.inspect()||v.api.photoGallery?.inspect()||v.api.jetting?.inspect()]))})};
+api.desktop={back:()=>navigate(-1),forward:()=>navigate(1),open,inspect:()=>({current:current(),history:[...history],cursor,clock:lastClock,loaded:[...views.keys()],viewStates:Object.fromEntries([...views].map(([id,v])=>[id,v.api.robotViewer?.inspect()||v.api.photoGallery?.inspect()||v.api.jetting?.inspect()||v.api.editor?.inspect()]))})};
