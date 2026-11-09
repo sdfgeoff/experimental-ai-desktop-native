@@ -153,7 +153,8 @@ fn fetch<'js>(ctx: Ctx<'js>, url: String) -> rquickjs::Result<ArrayBuffer<'js>> 
         get().map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?,
     )
 }
-pub(crate) fn write_file(path: &str, data: &[u8]) -> Result<()> {
+/// Write host-managed files, creating parent directories when necessary.
+pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

@@ -14,7 +14,25 @@ The first build downloads Rust dependencies. The pinned toolchain is Rust 1.94.1
 
 The canvas starts with spinning dots. Codex starts lazily when you submit a message or the renderer explicitly emits an action. It uses the installed `codex app-server` and your existing Codex login. Set `CODEX_BIN` to select another executable. Node is not part of Field; an installed Codex launcher may independently use Node.
 
-The built executable is `target/debug/field-native`. The font, JavaScript API, and default renderer are embedded in it. `--workspace DIR` chooses the working directory for Codex, local files, and session state. Otherwise the working directory is used; `./run` chooses this repository.
+The built executable is `target/debug/field-native`. The font, JavaScript API, and default renderer are embedded in it. Its only optional argument is a config-file path:
+
+```sh
+./run /path/to/config.json
+```
+
+With no argument, Field reads `~/.config/field/config.json`. If the selected config file does not exist, it creates the parent directories and writes a default configuration. The default workspace is `~/.local/share/field`; it is also created when needed. Both the application and Codex enter this workspace, and script/asset paths and `.local` session files use it.
+
+A configuration can contain:
+
+```json
+{
+  "workspace": "~/.local/share/field"
+}
+```
+
+The generated file stores the resolved absolute default path. You can change it to any workspace, including this repository to continue using its existing renderers and saved session. Existing files are not moved. `~` expands to your home directory. Relative workspace paths are resolved against the config file's directory; a relative config argument is resolved from the directory where you launched Field.
+
+Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values replace `~/.config` and `~/.local/share`. Unset, empty, or relative values use the standard [XDG defaults](https://specifications.freedesktop.org/basedir/latest/). A config without a `workspace` setting uses the data-directory default. Malformed configs and invalid workspace settings report an error without overwriting the file. No other application command-line switches are supported.
 
 ## Use
 
@@ -32,7 +50,7 @@ The last successful renderer is saved as a source snapshot and original filename
 
 The Files view starts at Field's project tree. Select a file, click the text to place the caret, and type. Ctrl+S saves, Ctrl+F finds, Ctrl+Z undoes, and Ctrl+Y redoes. Shift+arrows or dragging select text. The path field opens a folder on Enter; Ctrl+A clears that field for replacement. Open buffers and recovery drafts persist under `.local/editor-session.json`; originals change only through Save. A disk-change check prevents silently overwriting external edits. Clipboard integration is not exposed by the current native input API. The desktop shell submits GPU frames only when its content, navigation, size, or minute clock changes; Field's native repaint loop is separate.
 
-Run `target/debug/field-native --render tests/desktop-smoke.js --output .local/desktop-test.png` to verify navigation, forward-history branching, state preservation, input coordinates, and the clock without changing saved history.
+Run `cargo run --locked --example render -- tests/desktop-smoke.js .local/desktop-test.png` to verify navigation, forward-history branching, state preservation, input coordinates, and the clock without changing saved history.
 
 ## File-based workflow
 
@@ -124,12 +142,12 @@ QuickJS has a 256 MiB JS heap limit, 1 MiB stack limit, five-second setup/evalua
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
-./run --render examples/sdf.js --output .local/sdf.png --frames 2
-./run --agent-smoke
+cargo run --locked --example render -- examples/sdf.js .local/sdf.png 2
+cargo test --locked codex_smoke -- --ignored --test-threads=1
 ```
 
 Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
-`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.
+The `render` Cargo example is a developer utility that executes the same QuickJS/GPU path without opening a window; its arguments are script path, output PNG, and optional frame count. These are not Field application flags. The ignored `codex_smoke` test uses the actual local Codex service in an isolated workspace: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model. Run it explicitly with one test thread; no screenshot is supplied to the agent.
 
-Editor checks: `node tests/editor-model.cjs` and `target/debug/field-native --render tests/editor-smoke.js --output .local/editor-test.png`. The integration check uses a dedicated scratch file and isolates draft recovery from the user's session.
+Editor checks: `node tests/editor-model.cjs` and `cargo run --locked --example render -- tests/editor-smoke.js .local/editor-test.png`. The integration check uses a dedicated scratch file and isolates draft recovery from the user's session.

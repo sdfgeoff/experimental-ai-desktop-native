@@ -1,9 +1,7 @@
-use crate::{
-    agent::{self, CommandIn},
-    runtime::{self, HostCommand, Notice},
-};
+use crate::agent::{self, CommandIn};
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Color32, Key, RichText, TextEdit};
+use field_native::runtime::{self, HostCommand, Notice};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, time::Duration};
 
@@ -30,7 +28,7 @@ pub struct App {
     last_pointer: Option<egui::Pos2>,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let render = cc
             .wgpu_render_state
             .as_ref()
@@ -46,7 +44,7 @@ impl App {
         style.visuals.window_fill = Color32::from_rgb(20, 27, 23);
         style.spacing.item_spacing = egui::vec2(10., 8.);
         cc.egui_ctx.set_style(style);
-        let mut app = Self {
+        Self {
             runtime,
             agent,
             notices,
@@ -67,11 +65,7 @@ impl App {
             size: [0, 0],
             buttons: 0,
             last_pointer: None,
-        };
-        if let Some(path) = initial {
-            app.request("install_renderer", json!({"path":path}));
         }
-        app
     }
     fn request(&mut self, op: &str, args: Value) {
         self.pending.push(self.runtime.request(op, args));

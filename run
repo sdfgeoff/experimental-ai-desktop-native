@@ -1,5 +1,12 @@
 #!/bin/sh
 set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# Preserve a config path relative to the caller before entering the build directory.
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        /*|"~"|"~/"*|-*) ;;
+        *) set -- "$PWD/$1" ;;
+    esac
+fi
 cd "$project_dir"
-exec cargo run --locked -- "$@"
+exec cargo run --locked --bin field-native -- "$@"
