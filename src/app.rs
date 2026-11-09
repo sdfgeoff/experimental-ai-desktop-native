@@ -1,73 +1,116 @@
-use crate::agent::{self, CommandIn};
+use crate::{
+    agent::{self, CommandIn},
+    editor::Editor,
+};
+use anyhow::Result;
 use crossbeam_channel::{Receiver, TryRecvError};
-use eframe::egui::{self, Color32, Key, RichText, TextEdit};
-use field_native::runtime::{self, HostCommand, Notice};
+use field_native::{
+    gpu::{Gpu, Target},
+    runtime::{self, Engine, HostCommand, Notice, Script},
+};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc};
+use winit::{
+    event::{ElementState, Ime, KeyEvent, Modifiers},
+    keyboard::{Key, NamedKey},
+};
 
-const BACKGROUND: Color32 = Color32::from_rgb(15, 21, 18);
-
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Canvas,
+    Prompt,
+    Reply,
+    Source,
+    Path,
+}
+impl Focus {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Canvas => "canvas",
+            Self::Prompt => "prompt",
+            Self::Reply => "reply",
+            Self::Source => "source",
+            Self::Path => "path",
+        }
+    }
+}
 pub struct App {
     runtime: runtime::Client,
     agent: agent::Client,
     notices: Receiver<Notice>,
     agent_events: Receiver<agent::Event>,
-    render: eframe::egui_wgpu::RenderState,
-    texture: Option<egui::TextureId>,
-    prompt: String,
-    response: String,
+    pub target: Option<Arc<Target>>,
+    host: Engine,
+    host_notices: Receiver<Notice>,
+    prompt: Editor,
+    response: Editor,
+    source: Editor,
+    source_path: Editor,
     error: String,
     connected: bool,
     busy: bool,
     submitted: bool,
-    inspector: bool,
-    source: String,
-    source_path: String,
+    pub inspector: bool,
     logs: VecDeque<String>,
     pending: Vec<Receiver<Value>>,
     size: [u32; 2],
-    buttons: u32,
-    last_pointer: Option<egui::Pos2>,
+    pub canvas_height: u32,
+    pub focus: Focus,
+    pub buttons: u32,
+    pub pointer: [f64; 2],
+    pub modifiers: Modifiers,
+    clipboard: Option<arboard::Clipboard>,
+    ime_active: bool,
+    state_key: String,
+    host_dirty: bool,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let render = cc
-            .wgpu_render_state
-            .as_ref()
-            .expect("wgpu renderer required")
-            .clone();
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32) -> Result<Self> {
         let (tx, notices) = crossbeam_channel::unbounded();
-        let runtime = runtime::spawn(render.device.clone(), render.queue.clone(), tx);
+        let runtime = runtime::spawn(device.clone(), queue.clone(), tx);
         let (tx, agent_events) = crossbeam_channel::unbounded();
         let agent = agent::spawn(runtime.clone(), tx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals.panel_fill = BACKGROUND;
-        style.visuals.window_fill = Color32::from_rgb(20, 27, 23);
-        style.spacing.item_spacing = egui::vec2(10., 8.);
-        cc.egui_ctx.set_style(style);
-        Self {
+        let (tx, host_notices) = crossbeam_channel::unbounded();
+        let host = Engine::from_script(
+            Gpu::new(device, queue, width, height),
+            &Script {
+                path: "field:host.js".into(),
+                code: include_str!("../js/host.js").into(),
+            },
+            tx,
+        )?;
+        let mut source_path = Editor::default();
+        source_path.set(".local/inspector.js".into());
+        Ok(Self {
             runtime,
             agent,
             notices,
             agent_events,
-            render,
-            texture: None,
-            prompt: String::new(),
-            response: String::new(),
+            target: None,
+            host,
+            host_notices,
+            prompt: Editor::default(),
+            response: Editor::default(),
+            source: Editor::default(),
+            source_path,
             error: String::new(),
             connected: false,
             busy: false,
             submitted: false,
             inspector: false,
-            source: String::new(),
-            source_path: ".local/inspector.js".into(),
             logs: VecDeque::new(),
-            pending: Vec::new(),
+            pending: vec![],
             size: [0, 0],
+            canvas_height: height,
+            focus: Focus::Prompt,
             buttons: 0,
-            last_pointer: None,
-        }
+            pointer: [0., 0.],
+            modifiers: Modifiers::default(),
+            clipboard: None,
+            ime_active: false,
+            state_key: String::new(),
+            host_dirty: true,
+        })
     }
     fn request(&mut self, op: &str, args: Value) {
         self.pending.push(self.runtime.request(op, args));
@@ -82,8 +125,8 @@ impl App {
         }
     }
     fn save_and_reload(&mut self) {
-        match runtime::write_file(&self.source_path, self.source.as_bytes()) {
-            Ok(()) => self.request("install_renderer", json!({"path":self.source_path})),
+        match runtime::write_file(&self.source_path.text, self.source.text.as_bytes()) {
+            Ok(()) => self.request("install_renderer", json!({"path":self.source_path.text})),
             Err(error) => self.error = error.to_string(),
         }
     }
@@ -94,36 +137,29 @@ impl App {
         }
     }
     fn submit(&mut self) {
-        let text = self.prompt.trim().to_string();
+        let text = self.prompt.text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.prompt.clear();
+        self.prompt.set(String::new());
         match text.as_str(){
-            "/new"=>{let _=self.agent.tx.send(CommandIn::New);self.response.clear();self.error.clear();},
-            "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.install_builtin("dots");self.response.clear();self.error.clear();},
+            "/new"=>{let _=self.agent.tx.send(CommandIn::New);self.response.set(String::new());self.error.clear();},
+            "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.install_builtin("dots");self.response.set(String::new());self.error.clear();},
             "/inspect"=>{self.inspector = !self.inspector;self.request("get_runtime",json!({}));},
+            "/text"=>self.install_builtin("text"),
             "/sdf"=>self.install_builtin("sdf"),
             "/resume"=>self.request_host(HostCommand::Resume),
             "/capture"=>self.request_host(HostCommand::Capture(".local/canvas.png".into())),
-            "/help"=>self.response="/new  /reset  /inspect  /sdf  /resume  /capture  /load PATH\nEnter to submit or steer; Shift+Enter for a newline.".into(),
+            "/help"=>self.response.set("/new  /reset  /inspect  /text  /sdf  /resume  /capture  /load PATH\nEnter: submit/steer; Shift+Enter: newline. F1: inspector. Ctrl+A/C/X/V: select/copy/cut/paste.".into()),
             _ if text.starts_with("/load ")=>self.request("install_renderer",json!({"path":text[6..].trim()})),
-            _=>{if !self.busy{self.response.clear();}self.error.clear();self.submitted=true;let _=self.agent.tx.send(CommandIn::Submit(text));},
+            _=>{if !self.busy{self.response.set(String::new());}self.error.clear();self.submitted=true;let _=self.agent.tx.send(CommandIn::Submit(text));},
         }
     }
     fn poll(&mut self) {
         while let Ok(n) = self.notices.try_recv() {
             match n {
                 Notice::Target(target) => {
-                    let mut renderer = self.render.renderer.write();
-                    if let Some(id) = self.texture.take() {
-                        renderer.free_texture(&id);
-                    }
-                    self.texture = Some(renderer.register_native_texture(
-                        &self.render.device,
-                        &target.display_view,
-                        wgpu::FilterMode::Linear,
-                    ));
+                    self.target = Some(target);
                 }
                 Notice::Log(s) => self.log(s),
                 Notice::Error(s) => {
@@ -144,19 +180,19 @@ impl App {
                     self.busy = busy;
                 }
                 agent::Event::Text(s) => {
-                    self.response.push_str(&s);
-                    if self.response.len() > 32000 {
-                        let start = self.response.len() - 24000;
+                    self.response.text.push_str(&s);
+                    if self.response.text.len() > 32000 {
+                        let start = self.response.text.len() - 24000;
                         let start = (start..)
-                            .find(|&i| self.response.is_char_boundary(i))
+                            .find(|&i| self.response.text.is_char_boundary(i))
                             .unwrap();
-                        self.response = self.response[start..].into();
+                        self.response.set(self.response.text[start..].into());
                     }
                 }
                 agent::Event::Error(s) => self.error = s,
                 agent::Event::Log(s) => self.log(s),
                 agent::Event::Fresh => {
-                    self.response.clear();
+                    self.response.set(String::new());
                     self.error.clear();
                 }
             }
@@ -174,405 +210,320 @@ impl App {
             if v["ok"] == false {
                 self.error = v["error"].as_str().unwrap_or("Runtime error").into();
             } else if let Some(source) = v["result"]["source"].as_str() {
-                self.source = source.into();
+                self.source.set(source.into());
                 if let Some(path) = v["result"]["sourcePath"].as_str() {
-                    self.source_path = path.into();
+                    self.source_path.set(path.into());
                 }
             } else if v["result"]["installed"] == true {
                 if let Some(path) = v["result"]["path"].as_str() {
-                    self.source_path = path.into();
+                    self.source_path.set(path.into());
                 }
                 if self.inspector {
                     self.request("get_runtime", json!({}));
                 }
             } else if let Some(path) = v["result"]["path"].as_str() {
-                self.response = format!("Saved {path}");
+                self.response.set(format!("Saved {path}"));
             }
         }
     }
-    fn canvas_input(&mut self, ctx: &egui::Context, rect: egui::Rect, response: &egui::Response) {
-        let scale = ctx.pixels_per_point();
-        let events = ctx.input(|i| i.events.clone());
-        for event in events {
-            match event {
-                egui::Event::PointerMoved(pos) => {
-                    if response.contains_pointer() || self.buttons != 0 {
-                        self.last_pointer = Some(pos);
-                        self.runtime.input(json!({"type":"pointermove","x":(pos.x-rect.left())*scale,"y":(pos.y-rect.top())*scale,"buttons":self.buttons}));
-                    }
+    fn editor(&mut self) -> Option<&mut Editor> {
+        match self.focus {
+            Focus::Canvas => None,
+            Focus::Prompt => Some(&mut self.prompt),
+            Focus::Reply => Some(&mut self.response),
+            Focus::Source => Some(&mut self.source),
+            Focus::Path => Some(&mut self.source_path),
+        }
+    }
+    fn writable(&self) -> bool {
+        self.focus != Focus::Canvas && self.focus != Focus::Reply
+    }
+    fn action(&mut self, v: Value) {
+        match v["action"].as_str().unwrap_or("") {
+            "focus" => {
+                self.focus = match v["field"].as_str().unwrap_or("") {
+                    "source" => Focus::Source,
+                    "path" => Focus::Path,
+                    "reply" => Focus::Reply,
+                    _ => Focus::Prompt,
+                };
+                if let Some(e) = self.editor() {
+                    e.position(
+                        v["cursor"].as_u64().unwrap_or(0) as usize,
+                        v["extend"].as_bool().unwrap_or(false),
+                    );
                 }
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers,
-                } => {
-                    if response.contains_pointer() || self.buttons != 0 {
-                        let button = match button {
-                            egui::PointerButton::Primary => 0,
-                            egui::PointerButton::Secondary => 2,
-                            egui::PointerButton::Middle => 1,
-                            _ => 3,
-                        };
-                        let bit = match button {
-                            0 => 1,
-                            1 => 4,
-                            2 => 2,
-                            _ => 8,
-                        };
-                        if pressed {
-                            self.buttons |= bit;
-                        } else {
-                            self.buttons &= !bit;
+            }
+            "submit" => {
+                self.submit();
+                self.focus = Focus::Prompt;
+            }
+            "stop" => {
+                let _ = self.agent.tx.send(CommandIn::Stop);
+            }
+            "reload" => self.save_and_reload(),
+            "close-inspector" => {
+                self.inspector = false;
+                self.focus = Focus::Prompt;
+            }
+            "clear-error" => self.error.clear(),
+            _ => {}
+        }
+        self.host_dirty = true;
+    }
+    pub fn input(&mut self, event: Value, host: bool) {
+        if host {
+            if let Err(e) = self.host.event(event) {
+                self.error = format!("Host input: {e}");
+            }
+            self.host_dirty = true;
+        } else {
+            self.runtime.input(event);
+        }
+    }
+    fn key_name(key: &Key) -> String {
+        match key {
+            Key::Character(s) => s.to_string(),
+            Key::Named(NamedKey::Space) => " ".into(),
+            Key::Named(n) => format!("{n:?}"),
+            Key::Dead(_) => "Dead".into(),
+            Key::Unidentified(_) => "Unidentified".into(),
+        }
+    }
+    pub fn key(&mut self, event: KeyEvent) {
+        let pressed = event.state == ElementState::Pressed;
+        let mods = self.modifiers.state();
+        if pressed && event.logical_key == Key::Named(NamedKey::F1) {
+            self.inspector = !self.inspector;
+            if self.inspector {
+                self.request("get_runtime", json!({}));
+            }
+            self.focus = Focus::Prompt;
+            return;
+        }
+        if self.focus == Focus::Canvas {
+            self.runtime.input(json!({"type":if pressed{"keydown"}else{"keyup"},"key":Self::key_name(&event.logical_key),"code":format!("{:?}",event.physical_key),"repeat":event.repeat,"shiftKey":mods.shift_key(),"ctrlKey":mods.control_key(),"altKey":mods.alt_key(),"metaKey":mods.super_key()}));
+            if pressed {
+                if let Some(text) = event.text {
+                    self.runtime
+                        .input(json!({"type":"textinput","text":text.as_str()}));
+                }
+            }
+            return;
+        }
+        if !pressed {
+            return;
+        }
+        let command = mods.control_key() || mods.super_key();
+        if command {
+            if let Key::Character(ch) = &event.logical_key {
+                match ch.to_lowercase().as_str() {
+                    "a" => {
+                        if let Some(e) = self.editor() {
+                            e.position(0, false);
+                            e.position(e.text.len(), true);
                         }
-                        if pressed && rect.contains(pos) {
-                            response.request_focus();
+                    }
+                    "c" | "x" => {
+                        let cut = ch.eq_ignore_ascii_case("x") && self.writable();
+                        let selected = self
+                            .editor()
+                            .map(|e| e.selected().to_owned())
+                            .unwrap_or_default();
+                        if !selected.is_empty() {
+                            if self.clipboard.is_none() {
+                                self.clipboard = arboard::Clipboard::new().ok();
+                            }
+                            if let Some(c) = &mut self.clipboard {
+                                let _ = c.set_text(selected);
+                            }
+                            if cut {
+                                self.editor().unwrap().insert("");
+                            }
                         }
-                        self.runtime.input(json!({"type":if pressed{"pointerdown"}else{"pointerup"},"x":(pos.x-rect.left())*scale,"y":(pos.y-rect.top())*scale,"button":button,"buttons":self.buttons,"shiftKey":modifiers.shift,"ctrlKey":modifiers.ctrl,"altKey":modifiers.alt}));
+                    }
+                    "v" => {
+                        if self.writable() {
+                            if self.clipboard.is_none() {
+                                self.clipboard = arboard::Clipboard::new().ok();
+                            }
+                            if let Some(text) =
+                                self.clipboard.as_mut().and_then(|c| c.get_text().ok())
+                            {
+                                self.editor().unwrap().insert(&text);
+                            }
+                        }
+                    }
+                    "s" => {
+                        if self.inspector {
+                            self.save_and_reload();
+                        }
+                    }
+                    _ => {}
+                }
+                self.host_dirty = true;
+                return;
+            }
+        }
+        let shift = mods.shift_key();
+        let writable = self.writable();
+        match event.logical_key {
+            Key::Named(NamedKey::Enter) => {
+                if self.focus == Focus::Prompt && !shift {
+                    self.submit();
+                } else if self.focus == Focus::Path {
+                    self.save_and_reload();
+                } else if writable {
+                    self.editor().unwrap().insert("\n");
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.inspector = false;
+                self.focus = Focus::Prompt;
+            }
+            Key::Named(NamedKey::Backspace) if writable => self.editor().unwrap().backspace(),
+            Key::Named(NamedKey::Delete) if writable => self.editor().unwrap().delete(),
+            Key::Named(NamedKey::ArrowLeft) => self.editor().unwrap().horizontal(false, shift),
+            Key::Named(NamedKey::ArrowRight) => self.editor().unwrap().horizontal(true, shift),
+            Key::Named(NamedKey::ArrowUp) => self.editor().unwrap().vertical(false, shift),
+            Key::Named(NamedKey::ArrowDown) => self.editor().unwrap().vertical(true, shift),
+            Key::Named(NamedKey::Home) => self.editor().unwrap().line_edge(false, shift),
+            Key::Named(NamedKey::End) => self.editor().unwrap().line_edge(true, shift),
+            Key::Named(NamedKey::Tab) if writable => self.editor().unwrap().insert("    "),
+            _ => {
+                if writable && !self.ime_active && !mods.alt_key() {
+                    if let Some(text) = event.text {
+                        if !text.chars().any(char::is_control) {
+                            self.editor().unwrap().insert(&text);
+                        }
                     }
                 }
-                egui::Event::MouseWheel { delta, .. } => {
-                    if response.hovered() {
-                        let pos = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(rect.min);
-                        self.runtime.input(json!({"type":"wheel","deltaX":delta.x*scale,"deltaY":-delta.y*scale,"x":(pos.x-rect.left())*scale,"y":(pos.y-rect.top())*scale}));
-                    }
+            }
+        }
+        self.host_dirty = true;
+    }
+    pub fn ime(&mut self, event: Ime) {
+        match event {
+            Ime::Preedit(s, _) => self.ime_active = !s.is_empty(),
+            Ime::Commit(s) => {
+                self.ime_active = false;
+                if self.focus == Focus::Canvas {
+                    self.runtime.input(json!({"type":"textinput","text":s}));
+                } else if self.writable() {
+                    self.editor().unwrap().insert(&s);
+                    self.host_dirty = true;
                 }
-                egui::Event::Key {
-                    key,
-                    physical_key,
-                    pressed,
-                    repeat,
-                    modifiers,
-                } => {
-                    if response.has_focus() {
-                        self.runtime.input(json!({"type":if pressed{"keydown"}else{"keyup"},"key":format!("{key:?}"),"code":format!("{:?}",physical_key.unwrap_or(key)),"repeat":repeat,"shiftKey":modifiers.shift,"ctrlKey":modifiers.ctrl,"altKey":modifiers.alt}));
-                    }
-                }
-                egui::Event::Text(text) => {
-                    if response.has_focus() {
-                        self.runtime.input(json!({"type":"textinput","text":text}));
-                    }
-                }
+            }
+            Ime::Disabled => self.ime_active = false,
+            _ => {}
+        }
+    }
+    pub fn update(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f64,
+        time: f64,
+    ) -> Result<Arc<Target>> {
+        self.poll();
+        while let Ok(n) = self.host_notices.try_recv() {
+            match n {
+                Notice::Action(v) => self.action(v["payload"].clone()),
+                Notice::Error(e) => self.error = e,
+                Notice::Log(s) => self.log(s),
                 _ => {}
             }
         }
-    }
-}
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.poll();
-        ctx.request_repaint_after(Duration::from_millis(16));
-        egui::TopBottomPanel::bottom("prompt")
-            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(12.))
-            .show(ctx, |ui| {
-                if !self.error.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::LIGHT_RED, &self.error);
-                        if ui.small_button("×").clicked() {
-                            self.error.clear();
-                        }
-                    });
-                }
-                if !self.connected && self.submitted && !self.busy {
-                    ui.label(
-                        RichText::new("Codex disconnected — submit to reconnect")
-                            .color(Color32::YELLOW),
-                    );
-                }
-                if !self.response.is_empty() {
-                    egui::ScrollArea::vertical()
-                        .id_salt("reply")
-                        .max_height(135.)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(&self.response).wrap().selectable(true));
-                        });
-                }
-                let action = composer(
-                    ui,
-                    &mut self.prompt,
-                    self.busy,
-                    !self.submitted && ctx.input(|i| i.time) < 1.,
-                );
-                if action.stop {
-                    let _ = self.agent.tx.send(CommandIn::Stop);
-                }
-                if action.submit {
-                    self.submit();
-                    ctx.memory_mut(|m| m.request_focus(egui::Id::new("prompt-edit")));
-                }
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BACKGROUND))
-            .show(ctx, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let scale = ctx.pixels_per_point();
-                let size = [
-                    (rect.width() * scale).max(1.) as u32,
-                    (rect.height() * scale).max(1.) as u32,
-                ];
-                if size != self.size {
-                    self.size = size;
-                    self.runtime
-                        .input(json!({"type":"resize","width":size[0],"height":size[1]}));
-                }
-                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                if let Some(texture) = self.texture {
-                    ui.painter().image(
-                        texture,
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
-                }
-                self.canvas_input(ctx, rect, &response);
-            });
-        if self.inspector {
-            let mut open = true;
-            egui::Window::new("Renderer inspector")
-                .open(&mut open)
-                .default_size([760., 560.])
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Refresh").clicked() {
-                            self.request("get_runtime", json!({}));
-                        }
-                        if ui.button("Save and reload").clicked() {
-                            self.save_and_reload();
-                        }
-                        if ui.button("Resume").clicked() {
-                            self.request_host(HostCommand::Resume);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("File:");
-                        ui.text_edit_singleline(&mut self.source_path);
-                    });
-                    egui::ScrollArea::vertical()
-                        .max_height(360.)
-                        .show(ui, |ui| {
-                            ui.add(
-                                TextEdit::multiline(&mut self.source)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(18),
-                            );
-                        });
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(130.)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.logs {
-                                ui.monospace(line);
-                            }
-                        });
-                });
-            self.inspector = open;
+        let scale = scale as f32;
+        let input_lines = (self.prompt.text.lines().count().max(1) as f32).min(5.);
+        let reply = if self.response.text.is_empty() {
+            0.
+        } else {
+            135f32.min(height as f32 / scale / 3.)
+        };
+        let host_height = (input_lines * 23.
+            + 40.
+            + if self.error.is_empty() { 0. } else { 36. }
+            + if reply > 0. { reply + 8. } else { 0. })
+            * scale;
+        let canvas_height = height.saturating_sub(host_height.ceil() as u32).max(1);
+        if self.size != [width, height] {
+            self.host.resize(width, height)?;
+            self.size = [width, height];
+            self.host_dirty = true;
         }
+        if self.canvas_height != canvas_height {
+            self.canvas_height = canvas_height;
+            self.runtime
+                .input(json!({"type":"resize","width":width,"height":canvas_height}));
+        }
+        // Also notify the runtime when only the width changes.
+        if self.target.as_ref().is_some_and(|t| t.width != width) {
+            self.runtime
+                .input(json!({"type":"resize","width":width,"height":canvas_height}));
+        }
+        fn editor(e: &Editor) -> Value {
+            let r = e.selection();
+            json!({"text":e.text,"cursor":e.text[..e.cursor].encode_utf16().count(),"selection":[e.text[..r.start].encode_utf16().count(),e.text[..r.end].encode_utf16().count()]})
+        }
+        let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
+        let key = state.to_string();
+        if key != self.state_key || self.host_dirty {
+            self.host.eval(&format!("host.update({key})"), 1000)?;
+            self.host.frame(time)?;
+            self.state_key = key;
+            self.host_dirty = false;
+        }
+        Ok(self.host.target())
     }
 }
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.agent.tx.send(CommandIn::Shutdown);
-        let _ = self.runtime.host(HostCommand::Shutdown);
+        let _ = self
+            .runtime
+            .host(HostCommand::Shutdown)
+            .recv_timeout(std::time::Duration::from_secs(3));
     }
 }
 
-#[derive(Default)]
-struct ComposerAction {
-    submit: bool,
-    stop: bool,
-}
-fn composer(ui: &mut egui::Ui, prompt: &mut String, busy: bool, focus: bool) -> ComposerAction {
-    let id = egui::Id::new("prompt-edit");
-    let mut action = ComposerAction::default();
-    let focused = ui.memory(|m| m.has_focus(id));
-    let enter=focused&&ui.input_mut(|i|{
-        let mut found=false;
-        i.events.retain(|e|{
-            if matches!(e,egui::Event::Key{key:Key::Enter,pressed:true,modifiers,..} if *modifiers==egui::Modifiers::NONE){found=true;false}else{true}
-        });found
-    });
-    ui.horizontal(|ui| {
-        if busy {
-            ui.spinner();
-        }
-        let button_width = if busy { 130. } else { 80. };
-        let edit = ui.add_sized(
-            [ui.available_width() - button_width, 44.],
-            TextEdit::multiline(prompt)
-                .id(id)
-                .hint_text("What do you want to do?  /help")
-                .desired_rows(1)
-                .lock_focus(true)
-                .return_key(egui::KeyboardShortcut::new(
-                    egui::Modifiers::SHIFT,
-                    Key::Enter,
-                )),
-        );
-        if focus {
-            edit.request_focus();
-        }
-        if busy && ui.button("Stop").clicked() {
-            action.stop = true;
-        }
-        action.submit = ui.button(if busy { "Steer" } else { "Submit" }).clicked() || enter;
-    });
-    action
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn enter_submits_shift_enter_inserts_newline_and_canvas_enter_stays_local() {
-        let ctx = egui::Context::default();
-        let mut text = String::new();
-        fn frame(
-            ctx: &egui::Context,
-            text: &mut String,
-            events: Vec<egui::Event>,
-            focus: bool,
-        ) -> bool {
-            let mut submit = false;
-            let input = egui::RawInput {
-                events,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1000., 200.),
-                )),
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    submit = composer(ui, text, true, focus).submit;
-                });
-            });
-            submit
-        }
-        fn key(modifiers: egui::Modifiers) -> egui::Event {
-            egui::Event::Key {
-                key: Key::Enter,
-                physical_key: Some(Key::Enter),
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }
-        }
-        frame(&ctx, &mut text, vec![], true);
-        frame(
-            &ctx,
-            &mut text,
-            vec![egui::Event::Text("hello".into())],
-            false,
-        );
-        assert!(!frame(
-            &ctx,
-            &mut text,
-            vec![key(egui::Modifiers::SHIFT)],
-            false
-        ));
-        frame(
-            &ctx,
-            &mut text,
-            vec![egui::Event::Text("world".into())],
-            false,
-        );
-        assert_eq!(text, "hello\nworld");
-        assert!(frame(
-            &ctx,
-            &mut text,
-            vec![key(egui::Modifiers::NONE)],
-            false
-        ));
-        assert_eq!(text, "hello\nworld");
-        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("prompt-edit")));
-        assert!(!frame(
-            &ctx,
-            &mut text,
-            vec![key(egui::Modifiers::NONE)],
-            false
-        ));
-    }
-    #[test]
-    fn native_canvas_and_host_background_match_after_egui_presentation() {
-        use field_native::gpu::{Gpu, Target, FORMAT};
-        let mut gpu = Gpu::headless(128, 64).unwrap();
-        let rgba = BACKGROUND.to_array();
-        gpu.call("submit",json!({"commands":[{"op":"render","attachment":{"view":0,"clearValue":[rgba[0] as f64/255.,rgba[1] as f64/255.,rgba[2] as f64/255.,1]},"commands":[]}]})).unwrap();
-        let canvas = gpu.target.clone();
-        gpu.target = Target::new(&gpu.device, 128, 64);
-        let mut renderer = eframe::egui_wgpu::Renderer::new(&gpu.device, FORMAT, None, 1, false);
-        let texture = renderer.register_native_texture(
-            &gpu.device,
-            &canvas.display_view,
-            wgpu::FilterMode::Linear,
-        );
-        let ctx = egui::Context::default();
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(128., 64.),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                let painter = ctx.layer_painter(egui::LayerId::background());
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(64., 64.)),
-                    0.,
-                    BACKGROUND,
-                );
-                painter.image(
-                    texture,
-                    egui::Rect::from_min_max(egui::pos2(64., 0.), egui::pos2(128., 64.)),
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                    Color32::WHITE,
-                );
-            },
-        );
-        for (id, delta) in &output.textures_delta.set {
-            renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
-        }
-        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        let screen = eframe::egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [128, 64],
-            pixels_per_point: 1.,
-        };
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        let callbacks =
-            renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &gpu.target.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            renderer.render(&mut pass, &jobs, &screen);
-        }
-        gpu.queue
-            .submit(callbacks.into_iter().chain([encoder.finish()]));
-        let image = image::load_from_memory(&gpu.snapshot().unwrap())
+    fn native_host_renders_composer_reply_and_inspector_without_egui() {
+        let gpu = Gpu::headless(960, 640).unwrap();
+        let mut app = App::new(gpu.device, gpu.queue, 960, 640).unwrap();
+        let host = app.update(960, 640, 1., 0.).unwrap();
+        assert_eq!(host.width, 960);
+        app.prompt.insert("/help");
+        app.submit();
+        assert!(app.response.text.contains("Shift+Enter"));
+        assert!(app.prompt.text.is_empty());
+        app.update(960, 640, 1., 0.6).unwrap();
+        let image = image::load_from_memory(&app.host.snapshot().unwrap())
             .unwrap()
             .into_rgba8();
-        assert_eq!(
-            image.get_pixel(32, 32).0,
-            rgba,
-            "Host color should be unchanged"
+        assert!(
+            image.pixels().filter(|p| p[0] > 150 && p[1] > 150).count() > 500,
+            "Host controls should contain visible analytic glyphs"
         );
         assert_eq!(
-            image.get_pixel(96, 32).0,
-            rgba,
-            "Canvas must match the host after presentation"
+            image.get_pixel(0, 639).0,
+            [15, 21, 18, 255],
+            "Host background retains its sRGB bytes"
+        );
+        app.inspector = true;
+        app.source
+            .set("const café = 'λ';\n// editor selection".into());
+        app.focus = Focus::Source;
+        app.source.position(6, false);
+        app.source.horizontal(true, true);
+        app.update(800, 600, 1.25, 1.).unwrap();
+        assert_eq!(app.host.target().width, 800);
+        assert_eq!(
+            app.host.eval("api.text.method", 1000).unwrap(),
+            "banded-event-flux"
         );
     }
 }

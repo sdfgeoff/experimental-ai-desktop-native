@@ -1,6 +1,8 @@
 mod agent;
 mod app;
 mod config;
+mod desktop;
+mod editor;
 use anyhow::{Context, Result};
 
 fn main() -> Result<()> {
@@ -8,19 +10,7 @@ fn main() -> Result<()> {
     std::env::set_current_dir(&workspace)
         .with_context(|| format!("Cannot enter workspace {}", workspace.display()))?;
     field_native::runtime::prepare_workspace(&workspace)?;
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Field")
-            .with_inner_size([1100., 760.]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Field",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    desktop::run()
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # Field native
 
-An experimental AI-controlled desktop canvas in a native Rust window. QuickJS runs the agent's JavaScript; `wgpu` executes its WGSL shaders. The native host draws the prompt bar with egui. There is no browser, DOM, JavaScript web server, or Canvas2D.
+An experimental AI-controlled desktop canvas in a native Rust window. QuickJS runs the agent's JavaScript; `wgpu` executes its WGSL shaders. A small winit/wgpu host draws the prompt, replies, and source inspector with banded event-flux text. Field has no egui/eframe dependency. There is no browser, DOM, JavaScript web server, or Canvas2D.
 
 This is an independent repository beside `experimental-ai-dekstop`. The browser project is unchanged.
 
@@ -38,11 +38,11 @@ Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values repl
 
 1. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
 2. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
-3. `/sdf` installs the SDF text/button demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
+3. `/text` installs the default event-flux text/button demo. `/sdf` retains the legacy comparison demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
 4. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
-5. `/load .local/field/examples/sdf.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
+5. `/load .local/field/examples/text.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
 
-The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
+The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/text/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
 
 ## Workspace content
 
@@ -90,9 +90,9 @@ GPU uploads and command submissions do not wait for validation results. Immediat
 
 The agent is instructed to check the console after renderer changes and fix new errors before finishing. Script/GPU errors and `console.error()` prompt an idle agent to check the console. While the agent is starting or working, errors stay in the console without steering it or queuing another turn. There is no message deduplication. A failing frame/input callback is still paused by the existing recovery mechanism.
 
-Raw pointer, wheel, keyboard, text, and resize events go to the local handler. Input wakes Codex through `api.emit()`; host error notices can also wake an idle agent. Explicit notifications arriving during a turn are batched for the next turn; prompt-bar followups steer immediately. Coordinates and frame dimensions are physical canvas pixels; time and delta are seconds. Keyboard `key` and `code` use egui names, not DOM key names. There is one frame handler and one event handler per installation.
+Raw pointer, wheel, keyboard, text, and resize events go to the local handler. Input wakes Codex through `api.emit()`; host error notices can also wake an idle agent. Explicit notifications arriving during a turn are batched for the next turn; prompt-bar followups steer immediately. Coordinates and frame dimensions are physical canvas pixels; time and delta are seconds. Keyboard `key` uses the logical character or winit named key; `code` reports the physical winit key. There is one frame handler and one event handler per installation.
 
-[`examples/dots.js`](examples/dots.js) shows shader rendering and uniform uploads. [`examples/sdf.js`](examples/sdf.js) shows GPU text, local hit testing, state, and explicit action emission.
+[`examples/dots.js`](examples/dots.js) shows shader rendering and uniform uploads. [`examples/text.js`](examples/text.js) shows the default GPU text renderer, local hit testing, state, and explicit action emission. [`examples/sdf.js`](examples/sdf.js) is the legacy SDF comparison.
 
 ## GPU and disk access
 
@@ -101,7 +101,8 @@ Raw pointer, wheel, keyboard, text, and resize events go to the local handler. I
 1. Supports WGSL render and compute pipelines; vertex/index/uniform/storage buffers; bind groups derived from automatic pipeline layouts; samplers and 2D textures; indexed/instanced drawing; depth testing; scissor rectangles; compute dispatch; buffer copies and readback.
 2. Render passes have one color attachment. Textures have one mip, one layer, and one sample. The source documents supported texture/vertex formats and descriptor fields. Explicit pipeline layouts, storage-texture bind groups, dynamic offsets, mipmaps, multiple render targets, WebGL/GLSL, and the complete WebGPU compatibility surface are not implemented.
 3. Uploads accept `ArrayBuffer` or typed arrays directly. `api.files.read(path)` reads binary files; `api.files.image(path)` decodes PNG/JPEG/WebP into RGBA pixels. Codex can use shell/Python to prepare data on disk, then upload it without an HTTP asset server. `api.files` also reads text/JSON, lists directories, and writes files. `api.fetch(url)` performs a native HTTP GET with a 20-second timeout and 128 MiB response limit.
-4. `api.font` includes a bundled 1024×1024 R8 SDF atlas, glyph metrics, and pixels; the atlas is also readable as `api.files.read('@font/atlas')`. The font is Liberation Sans, under the [included SIL Open Font License](assets/FONT-LICENSE). Canvas text is rendered by the agent's shaders; egui separately renders the fixed host controls.
+4. `api.text.createRenderer()` is the default text interface: original Liberation Sans outlines, closed-form event-flux pixel area, and 16 conservative horizontal bands covering each whole pixel footprint. It bundles 204 characters; unsupported characters use `?`. `begin(width,height)` starts a batch, `draw(text,x,baseline,size,color)` appends text, and `render()` submits it. `measure()` and `box()` support layouts; `commands()` and the exposed GPU handles support custom passes. An optional `{gpu}` facade supports window render targets and upload scheduling. The same renderer draws the native host controls. The font is under the [SIL Open Font License](assets/FONT-LICENSE).
+5. `api.font` and `@font/atlas` retain the legacy 1024×1024 R8 SDF atlas for existing scripts and explicit comparisons. `@font/curves` and `@font/bands` expose the embedded default outline data; normal text needs no filesystem assets or atlas setup. `.local/field/text.js` and `.local/field/text.wgsl` expose the default implementation. Event flux integrates signed winding rather than arbitrary overlapping-contour unions; font hinting and LCD subpixel filtering are not applied.
 
 Codex threads use `danger-full-access` and `approvalPolicy: never`, as requested. Native file reads/writes use ordinary process permissions, with no workspace jail. This is an application under your existing window manager, not a compositor or a getty session.
 
@@ -130,7 +131,7 @@ Contract tests validate representative inputs against both the generated JSON Sc
 ## Runtime layout and recovery
 
 ```text
-native window + egui prompt ──channels── Codex actor ──stdio JSONL── codex app-server
+winit window + event-flux host ──channels── Codex actor ──stdio JSONL── codex app-server
           │                                  │
           └────────channels───────── QuickJS worker
                                             │
@@ -138,7 +139,7 @@ native window + egui prompt ──channels── Codex actor ──stdio JSONL�
                                             │
                                      wgpu offscreen texture
                                             │
-                              egui samples the texture directly
+                              wgpu composites canvas and host textures
 ```
 
 The UI and agent connection remain responsive while JavaScript runs. A candidate renderer gets a fresh JS context, GPU registry, and canvas. Setup and its first frame must succeed before it replaces the active renderer. Filesystem/network side effects are ordinary native operations and are not rolled back if candidate setup fails.
@@ -151,9 +152,11 @@ QuickJS has a 256 MiB JS heap limit, 1 MiB stack limit, five-second setup/evalua
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
-cargo run --locked --example render -- examples/sdf.js .local/sdf.png 2
+cargo run --locked --example render -- examples/text.js .local/text.png 2
 cargo test --locked codex_smoke -- --ignored --test-threads=1
 ```
+
+The native host supports UTF-8 caret navigation, selection, Ctrl+A/C/X/V clipboard shortcuts, Shift+Enter newlines, Enter submit/steer, IME commits, mouse-wheel scrolling, and F1 source inspection. Canvas input keeps physical-pixel coordinates and pointer capture during drags. The inspector replaces the canvas while open and provides an editable path/source, Reload, and runtime logs.
 
 Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 

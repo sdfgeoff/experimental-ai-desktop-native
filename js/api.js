@@ -5,7 +5,7 @@ const call = (op, descriptor={}) => unwrap(__gpu(op, JSON.stringify(descriptor))
 const bytes = data => data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset+data.byteLength);
 globalThis.GPUBufferUsage = Object.freeze({MAP_READ:1,MAP_WRITE:2,COPY_SRC:4,COPY_DST:8,INDEX:16,VERTEX:32,UNIFORM:64,STORAGE:128,INDIRECT:256});
 globalThis.GPUTextureUsage = Object.freeze({COPY_SRC:1,COPY_DST:2,TEXTURE_BINDING:4,STORAGE_BINDING:8,RENDER_ATTACHMENT:16});
-let frameHandler=null, eventHandler=null;
+let frameHandler=null, eventHandler=null, legacyFontPixels=null;
 const gpu = {
   // GPU work is queued without waiting for validation. Errors available now throw;
   // deferred validation errors are reported in the virtual console by the host.
@@ -25,7 +25,7 @@ const gpu = {
   destroy(resource) { /* Release a resource handle. Replacing the renderer releases all its resources. */ return call('destroy',{resource}); },
 };
 const files = {
-  read(path) { /* Read any local file as ArrayBuffer. Relative paths use the workspace. '@font/atlas' is the bundled R8 SDF atlas. */ return __readFile(String(path)); },
+  read(path) { /* Read any local file as ArrayBuffer. Relative paths use the workspace. '@font/curves' and '@font/bands' are the default event-flux font; '@font/atlas' is the legacy SDF atlas. */ return __readFile(String(path)); },
   text(path) { /* Read UTF-8 text. */ return unwrap(__io('text',JSON.stringify({path}))); },
   json(path) { /* Parse a UTF-8 JSON file. */ return JSON.parse(this.text(path)); },
   list(path='.') { /* List directory entries as {name,directory}. */ return unwrap(__io('list',JSON.stringify({path}))); },
@@ -34,7 +34,8 @@ const files = {
   image(path) { /* Decode PNG/JPEG/WebP from disk to {width,height,pixels:Uint8Array} RGBA8. */ const d=unwrap(__io('image',JSON.stringify({path}))); return {width:d.width,height:d.height,pixels:new Uint8Array(__binary)}; },
 };
 globalThis.api = {
-  gpu, files, font:{...__font_meta, pixels:new Uint8Array(__readFile('@font/atlas'))},
+  // api.text (installed from text.js) is the default text renderer. api.font preserves legacy SDF compatibility.
+  gpu, files, font:{...__font_meta, get pixels(){return legacyFontPixels||(legacyFontPixels=new Uint8Array(__readFile('@font/atlas')));}},
   width:__width,height:__height,pixelRatio:1,state:JSON.parse(__initialState),
   onFrame(fn) { /* Replace the frame callback. fn({time,delta,width,height}); seconds, canvas pixels. Synchronous or immediately resolved promises only. */ frameHandler=fn; },
   onEvent(fn) { /* Replace the local input callback. Events: pointerdown/up/move {x,y,button,buttons}, wheel {x,y,deltaX,deltaY}, keydown/up {key,code,repeat}, resize {width,height}. This does not notify Codex. */ eventHandler=fn; },

@@ -1,0 +1,69 @@
+// Field's native host controls. This runtime is separate from the agent canvas.
+const text=api.text.createRenderer();
+const C={bg:[15/255,21/255,18/255,1],panel:[.085,.12,.095,1],line:[.19,.25,.20,1],fg:[.89,.93,.88,1],muted:[.53,.64,.55,1],accent:[.72,.87,.55,1],error:[1,.48,.4,1]};
+let state={},hits=[],editHits=[],drag=null,scrolls={reply:0,source:0};
+const measure=(s,size)=>text.measure(s,size);
+const draw=(s,x,y,size=15,color=C.fg)=>text.draw(s,x*state.scale,y*state.scale,size*state.scale,color);
+const box=(x,y,w,h,c)=>text.box(x*state.scale,y*state.scale,w*state.scale,h*state.scale,c);
+function button(label,x,y,w,action){box(x,y,w,30,C.panel);draw(label,x+10,y+21,14,C.accent);hits.push({x,y,w,h:30,action});}
+function lines(s,max,size){
+ let list=[],line='',width=0,start=0,at=0;
+ for(const ch of s){const adv=measure(ch,size);if(ch==='\n'||(width+adv>max&&line)){list.push({text:line,start,end:at});line='';width=0;start=at;if(ch==='\n'){at+=ch.length;start=at;continue;}}
+ line+=ch;width+=adv;at+=ch.length;}
+ list.push({text:line,start,end:at});return list;
+}
+function editor(field,value,x,y,w,h,size=15,readonly=false){
+ box(x,y,w,h,C.panel);const all=lines(value.text,w-20,size),lineH=size*1.45,visible=Math.max(1,Math.floor((h-12)/lineH));
+ let offset=field==='reply'?Math.max(0,all.length-visible-(scrolls.reply||0)):Math.max(0,Math.min(scrolls[field]||0,all.length-visible));
+ const focus=state.focus===field;
+ if(focus&&field!=='reply'&&!readonly){const caretLine=all.findIndex((l,i)=>value.cursor>=l.start&&(value.cursor<=l.end||i===all.length-1));if(caretLine<offset)offset=caretLine;if(caretLine>=offset+visible)offset=caretLine-visible+1;scrolls[field]=offset;}
+ editHits.push({field,x,y,w,h,size,all,offset,lineH});
+ for(let i=offset;i<Math.min(all.length,offset+visible);i++){
+  const l=all[i],baseline=y+size+7+(i-offset)*lineH;
+  const a=Math.max(value.selection[0],l.start),b=Math.min(value.selection[1],l.end);
+  if(b>a){const left=measure(l.text.slice(0,a-l.start),size),width=measure(l.text.slice(a-l.start,b-l.start),size);box(x+10+left,baseline-size,width,lineH,[.2,.32,.23,1]);}
+  draw(l.text,x+10,baseline,size);
+  if(focus&&value.cursor>=l.start&&value.cursor<=l.end&&state.caret){const cx=x+10+measure(l.text.slice(0,value.cursor-l.start),size);box(cx,baseline-size,1,lineH,C.accent);}
+ }
+ if(!value.text&&field==='prompt')draw('What do you want to do?  /help',x+10,y+size+7,size,C.muted);
+}
+function update(s){state=s;}
+api.onFrame(()=>{
+ if(!state.scale)return;const w=api.width/state.scale,h=api.height/state.scale,top=state.canvasHeight/state.scale;
+ text.begin(api.width,api.height);hits=[];editHits=[];
+ if(state.inspector){
+  draw('SOURCE INSPECTOR',16,27,14,C.accent);button('Reload',w-202,8,86,'reload');button('Close',w-106,8,90,'close-inspector');
+  editor('path',state.path,16,46,w-32,34,14);
+  editor('source',state.source,16,90,w-32,Math.max(30,top-230),14);
+  draw('RUNTIME LOG',16,top-123,12,C.muted);
+  const log=lines(state.logs.join('\n'),w-40,12).slice(-5);log.forEach((l,i)=>draw(l.text,20,top-101+i*18,12,C.muted));
+ }
+ box(0,top,w,1,C.line);let y=top+9;
+ if(state.error){draw(state.error.slice(0,Math.max(20,Math.floor((w-90)/8))),16,y+16,14,C.error);button('Clear',w-80,y-2,64,'clear-error');y+=36;}
+ if(state.response.text){editor('reply',state.response,12,y,w-24,state.replyHeight/state.scale,14,true);y+=state.replyHeight/state.scale+8;}
+ const inputHeight=h-y-12,actions=state.busy?174:96;
+ editor('prompt',state.prompt,12,y,w-actions-28,inputHeight,16);
+ if(state.busy){button('Stop',w-170,y+5,68,'stop');}
+ button(state.busy?'Steer':'Submit',w-94,y+5,80,'submit');
+ text.render();
+});
+function inside(e,r){return e.x>=r.x&&e.x<r.x+r.w&&e.y>=r.y&&e.y<r.y+r.h;}
+function hitEditor(e,r,extend){
+ const index=Math.max(0,Math.min(r.all.length-1,r.offset+Math.floor((e.y-r.y-6)/r.lineH))),l=r.all[index];let col=0,advance=0;
+ for(const ch of l.text){const a=measure(ch,r.size);if(e.x-r.x-10<advance+a*.5)break;advance+=a;col+=ch.length;}
+ // Native editor offsets are UTF-8 bytes, whereas JavaScript strings use UTF-16.
+ const prefix=state[r.field==='reply'?'response':r.field].text.slice(0,l.start+col);
+ let bytes=0;for(const ch of prefix){const n=ch.codePointAt(0);bytes+=n<128?1:n<2048?2:n<65536?3:4;}
+ api.emit('host',{action:'focus',field:r.field,cursor:bytes,extend});
+}
+api.onEvent(e=>{
+ if(!state.scale)return;const p={...e,x:e.x/state.scale,y:e.y/state.scale};
+ if(e.type==='pointerdown'){
+  for(const b of hits)if(inside(p,b)){api.emit('host',{action:b.action});return;}
+  for(const r of editHits)if(inside(p,r)){drag=r;hitEditor(p,r,!!e.shiftKey);return;}
+ }
+ if(e.type==='pointermove'&&drag&&e.buttons){hitEditor(p,drag,true);}
+ if(e.type==='pointerup')drag=null;
+ if(e.type==='wheel')for(const r of editHits)if(inside(p,r)){scrolls[r.field]=Math.max(0,(scrolls[r.field]||0)+(r.field==='reply'?-1:1)*Math.sign(e.deltaY)*3);break;}
+});
+globalThis.host={update};

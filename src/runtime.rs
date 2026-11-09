@@ -24,11 +24,15 @@ use std::{
 
 pub const DEFAULT: &str = include_str!("../examples/dots.js");
 pub const API: &str = include_str!("../js/api.js");
+pub const TEXT_API: &str = include_str!("../js/text.js");
 /// Materialize embedded host documentation; the installed app never reads its source checkout.
 pub fn prepare_workspace(workspace: impl AsRef<Path>) -> Result<()> {
     let root = workspace.as_ref().join(".local/field");
     for (name, text) in [
         ("api.js", API),
+        ("text.js", TEXT_API),
+        ("text.wgsl", include_str!("../assets/text/text.wgsl")),
+        ("examples/text.js", include_str!("../examples/text.js")),
         ("examples/dots.js", DEFAULT),
         ("examples/sdf.js", include_str!("../examples/sdf.js")),
         (
@@ -170,10 +174,11 @@ fn envelope(result: Result<Value>) -> String {
     .to_string()
 }
 fn read_file<'js>(ctx: Ctx<'js>, path: String) -> rquickjs::Result<ArrayBuffer<'js>> {
-    let data = if path == "@font/atlas" {
-        Ok(include_bytes!("../assets/font.bin").to_vec())
-    } else {
-        std::fs::read(&path)
+    let data = match path.as_str() {
+        "@font/atlas" => Ok(include_bytes!("../assets/font.bin").to_vec()),
+        "@font/curves" => Ok(include_bytes!("../assets/text/curves.f16").to_vec()),
+        "@font/bands" => Ok(include_bytes!("../assets/text/bands.bin").to_vec()),
+        _ => std::fs::read(&path),
     };
     ArrayBuffer::new(
         ctx.clone(),
@@ -267,6 +272,7 @@ pub fn builtin_path(name: &str) -> Result<String> {
     let code = match name {
         "dots" => DEFAULT,
         "sdf" => include_str!("../examples/sdf.js"),
+        "text" => include_str!("../examples/text.js"),
         _ => anyhow::bail!("Unknown built-in renderer: {name}"),
     };
     let path = format!(".local/builtin/{name}.js");
@@ -334,6 +340,8 @@ impl Engine {
             globals.set("__width",gpu.borrow().target.width)?;globals.set("__height",gpu.borrow().target.height)?;
             globals.set("__initialState",std::fs::read_to_string(".local/state.json").ok().filter(|s|serde_json::from_str::<Value>(s).is_ok()).unwrap_or("{}".into()))?;
             ctx.eval::<(),_>(format!("globalThis.__font_meta={};",include_str!("../assets/font.json")))?;
+            ctx.eval::<(),_>(format!("globalThis.__outline_meta={};",include_str!("../assets/text/glyphs.json")))?;
+            globals.set("__text_shader", include_str!("../assets/text/text.wgsl"))?;
             Ok(())
         }).map_err(|e|anyhow!("Native bindings: {e}"))?;
         let engine = Self {
@@ -347,6 +355,7 @@ impl Engine {
             events_running: true,
         };
         engine.eval_named(API, "field:api.js", 3000)?;
+        engine.eval_named(TEXT_API, "field:text.js", 3000)?;
         engine.run_script(script, 5000)?;
         engine.frame(0.)?;
         let errors = engine.gpu.borrow().poll_validation_errors();
@@ -411,6 +420,13 @@ impl Engine {
             500,
         )?;
         Ok(())
+    }
+    pub fn target(&self) -> Arc<Target> {
+        self.gpu.borrow().target.clone()
+    }
+    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
+        self.gpu.borrow_mut().resize(width, height);
+        self.event(json!({"type":"resize","width":width,"height":height}))
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         self.gpu.borrow().snapshot()
@@ -616,6 +632,14 @@ mod tests {
             std::fs::read_to_string(root.join(".local/field/examples/dots.js")).unwrap(),
             DEFAULT
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".local/field/text.js")).unwrap(),
+            TEXT_API
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".local/field/examples/text.js")).unwrap(),
+            include_str!("../examples/text.js")
+        );
         prepare_workspace(&root).unwrap();
     }
     #[test]
@@ -795,6 +819,21 @@ mod tests {
         assert!(
             matches!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),Notice::Action(v) if v["type"]=="test")
         );
+    }
+    #[test]
+    fn default_text_is_embedded_banded_flux_and_preserves_legacy_font() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let e = engine(include_str!("../examples/text.js"));
+        let info = e.eval("({method:api.text.method, docs:api.help('text.createRenderer').includes('banded event-flux'), curves:api.files.read('@font/curves').byteLength, bands:api.files.read('@font/bands').byteLength, legacy:api.font.pixels.length})", 1000).unwrap();
+        assert_eq!(info["method"], "banded-event-flux");
+        assert_eq!(info["docs"], true);
+        assert!(info["curves"].as_u64().unwrap() > 0);
+        assert!(info["bands"].as_u64().unwrap() > 0);
+        assert_eq!(info["legacy"], 1024 * 1024);
+        let image = image::load_from_memory(&e.snapshot().unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert!(image.pixels().filter(|p| p[0] > 150 && p[1] > 150).count() > 1000);
     }
     #[test]
     fn failed_install_preserves_canvas_and_worker_recovers() {

@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+winit = "0.30.13"
+arboard = { version = "3.6.1", default-features = false }
 anyhow = "1"
 crossbeam-channel = "0.5"
-eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 pollster = "0.4"
 rquickjs = { version = "0.14", features = ["array-buffer"] }
