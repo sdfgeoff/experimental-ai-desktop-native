@@ -1,4 +1,17 @@
 [
-  {"id":"photos","title":"Photos","path":"renderers/photos.js"},
-  {"id":"robot","title":"Quadruped CAD","path":"renderers/robot.js"}
+  {
+    "id": "photos",
+    "title": "Photos",
+    "path": "renderers/photos.js"
+  },
+  {
+    "id": "robot",
+    "title": "Quadruped CAD",
+    "path": "renderers/robot.js"
+  },
+  {
+    "id": "jetting",
+    "title": "Jetting",
+    "path": "renderers/jetting.js"
+  }
 ]

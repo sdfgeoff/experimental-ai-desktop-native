@@ -1,7 +1,7 @@
 // Run with: target/debug/field-native --render tests/desktop-smoke.js --output .local/desktop-test.png
 // Use memory-only persistence so verification does not alter the user's history.
 let desktopFrame,desktopEvent;
-const desktopApi={...api,state:{},save(state){this.state=state;},onFrame(fn){desktopFrame=fn;},onEvent(fn){desktopEvent=fn;}};
+const desktopApi={...api,state:{desktop:{history:['photos','robot'],cursor:1}},save(state){this.state=state;},onFrame(fn){desktopFrame=fn;},onEvent(fn){desktopEvent=fn;}};
 new Function('api',api.files.text('renderers/desktop.js'))(desktopApi);
 const desktop=desktopApi.desktop;
 function check(condition,message){if(!condition)throw Error(message);}
@@ -34,5 +34,19 @@ check(desktop.inspect().current==='photos','Alt-Left navigates back');
 desktopEvent({type:'keydown',key:'ArrowRight',altKey:true});frame();
 check(desktop.inspect().current==='robot','Alt-Right navigates forward');
 check(/^\d\d:\d\d$/.test(desktop.inspect().clock),'Clock shows local hour and minute');
+desktop.open('jetting');frame();
+check(desktop.inspect().viewStates.jetting.page===0,'Jetting opens apparatus diagram');
+const s=Math.min((936-36)/1360,(548-28)/690),ox=(936-1360*s)/2,oy=(548-690*s)/2;
+function diagramClick(x,y){click(12+ox+x*s,80+oy+y*s);frame();}
+diagramClick(460,270);
+check(desktop.inspect().viewStates.jetting.detail===1,'Apparatus component detail responds');
+diagramClick(300,119);
+check(desktop.inspect().viewStates.jetting.page===1,'Droplet cycle tab responds');
+diagramClick(1180,360);
+check(desktop.inspect().viewStates.jetting.phase===3,'Droplet phase responds');
+diagramClick(530,119);
+check(desktop.inspect().viewStates.jetting.page===2,'Build sequence tab responds');
+desktop.back();frame();desktop.forward();frame();
+check(desktop.inspect().viewStates.jetting.page===2,'Diagram selection survives history navigation');
 console.log('Desktop smoke checks passed');
 api.onFrame(desktopFrame);api.onEvent(desktopEvent);

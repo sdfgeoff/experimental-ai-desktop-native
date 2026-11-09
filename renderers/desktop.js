@@ -76,4 +76,4 @@ api.onFrame(frame=>{
  gpu.submit([{op:'render',attachment:{view:0,clearValue:[0.91,0.935,0.95,1]},commands:[{op:'vertex',slot:0,id:vertices},{op:'pipeline',id:ui},{op:'group',index:0,id:uiGroup},{op:'draw',count:uiCount},{op:'pipeline',id:content},{op:'group',index:0,id:contentGroup},{op:'draw',count:6,firstVertex:uiCount}]}]);
 });
 resize(width,height);
-api.desktop={back:()=>navigate(-1),forward:()=>navigate(1),open,inspect:()=>({current:current(),history:[...history],cursor,clock:lastClock,loaded:[...views.keys()],viewStates:Object.fromEntries([...views].map(([id,v])=>[id,v.api.robotViewer?.inspect()||v.api.photoGallery?.inspect()]))})};
+api.desktop={back:()=>navigate(-1),forward:()=>navigate(1),open,inspect:()=>({current:current(),history:[...history],cursor,clock:lastClock,loaded:[...views.keys()],viewStates:Object.fromEntries([...views].map(([id,v])=>[id,v.api.robotViewer?.inspect()||v.api.photoGallery?.inspect()||v.api.jetting?.inspect()]))})};
