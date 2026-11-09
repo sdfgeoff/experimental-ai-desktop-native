@@ -5,12 +5,14 @@ use crate::{
 use anyhow::{anyhow, Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 use rquickjs::{
-    ArrayBuffer, CatchResultExt, Context, Ctx, Exception, Function, Runtime, Value as JsValue,
+    context::EvalOptions, ArrayBuffer, CatchResultExt, Context, Ctx, Exception, Function, Runtime,
+    Value as JsValue,
 };
 use serde_json::{json, Value};
 use std::io::Read;
 use std::{
     cell::RefCell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -135,7 +137,7 @@ fn fetch<'js>(ctx: Ctx<'js>, url: String) -> rquickjs::Result<ArrayBuffer<'js>> 
         get().map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?,
     )
 }
-fn write_file(path: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn write_file(path: &str, data: &[u8]) -> Result<()> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -145,17 +147,97 @@ fn write_file(path: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Source bytes and their original filename are captured at explicit load time.
+pub struct Script {
+    pub path: String,
+    pub code: String,
+}
+impl Script {
+    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        let requested = path.as_ref();
+        let path = std::fs::canonicalize(requested)
+            .with_context(|| format!("Cannot load script {}", requested.display()))?;
+        let code = std::fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read script {}", path.display()))?;
+        Ok(Self {
+            path: path.to_str().context("Script path must be UTF-8")?.into(),
+            code,
+        })
+    }
+    fn from_args(args: &Value) -> Result<Self> {
+        anyhow::ensure!(
+            args.get("code").is_none(),
+            "install_renderer accepts a file path; write code to disk first"
+        );
+        Self::read(args["path"].as_str().context("path is required")?)
+    }
+    fn save(&self, session: &Path) -> Result<()> {
+        let pending = session.with_extension("json.next");
+        write_file(
+            pending.to_str().context("Session path must be UTF-8")?,
+            json!({"path":self.path,"code":self.code})
+                .to_string()
+                .as_bytes(),
+        )?;
+        std::fs::rename(pending, session)?;
+        Ok(())
+    }
+    fn restore(session: &Path) -> Result<Self> {
+        if session.exists() {
+            let saved: Value = serde_json::from_slice(&std::fs::read(session)?)?;
+            return Ok(Self {
+                path: saved["path"]
+                    .as_str()
+                    .context("Saved renderer has no path")?
+                    .into(),
+                code: saved["code"]
+                    .as_str()
+                    .context("Saved renderer has no code")?
+                    .into(),
+            });
+        }
+        let legacy = session.with_extension("js");
+        if legacy.exists() {
+            return Self::read(legacy);
+        }
+        Self::read(builtin_path("dots")?)
+    }
+}
+pub fn builtin_path(name: &str) -> Result<String> {
+    let code = match name {
+        "dots" => DEFAULT,
+        "sdf" => include_str!("../examples/sdf.js"),
+        _ => anyhow::bail!("Unknown built-in renderer: {name}"),
+    };
+    let path = format!(".local/builtin/{name}.js");
+    write_file(&path, code.as_bytes())?;
+    Ok(path)
+}
+
 pub struct Engine {
     ctx: Context,
     _rt: Runtime,
     pub gpu: Rc<RefCell<Gpu>>,
     deadline: Arc<AtomicU64>,
     pub source: String,
+    pub source_path: String,
     pub running: bool,
     events_running: bool,
 }
 impl Engine {
+    #[cfg(test)]
     pub fn new(gpu: Gpu, source: &str, notice: impl Into<Output>) -> Result<Self> {
+        Self::from_script(
+            gpu,
+            &Script {
+                path: "<renderer>".into(),
+                code: source.into(),
+            },
+            notice,
+        )
+    }
+    pub fn from_script(gpu: Gpu, script: &Script, notice: impl Into<Output>) -> Result<Self> {
+        let source = &script.code;
         let notice = notice.into();
         let rt = Runtime::new().map_err(|e| anyhow!("{e}"))?;
         rt.set_memory_limit(256 * 1024 * 1024);
@@ -200,26 +282,40 @@ impl Engine {
             gpu,
             deadline,
             source: source.into(),
+            source_path: script.path.clone(),
             running: true,
             events_running: true,
         };
-        engine.eval(API, 3000)?;
-        engine.eval(&format!("(async()=>{{\n{source}\n}})()"), 5000)?;
+        engine.eval_named(API, "field:api.js", 3000)?;
+        engine.run_script(script, 5000)?;
         engine.frame(0.)?;
         Ok(engine)
     }
     pub fn eval(&self, code: &str, budget: u64) -> Result<Value> {
+        self.eval_named(code, "<evaluate_js>", budget)
+    }
+    fn run_script(&self, script: &Script, budget: u64) -> Result<Value> {
+        // No leading newline: source line numbers remain the same inside the async wrapper.
+        self.eval_named(
+            &format!("(async()=>{{{}\n}})()", script.code),
+            &script.path,
+            budget,
+        )
+    }
+    fn eval_named(&self, code: &str, filename: &str, budget: u64) -> Result<Value> {
         self.deadline.store(now() + budget, Ordering::Relaxed);
         let result = self.ctx.with(|ctx| -> Result<Value> {
+            let mut options = EvalOptions::default();
+            options.filename = Some(filename.into());
             let value = ctx
-                .eval::<JsValue, _>(code)
+                .eval_with_options::<JsValue, _>(code, options)
                 .catch(&ctx)
-                .map_err(|e| anyhow!("{e}"))?;
+                .map_err(|e| anyhow!("{filename}: {e}"))?;
             let value = if let Some(promise) = value.as_promise() {
                 promise
                     .finish::<JsValue>()
                     .catch(&ctx)
-                    .map_err(|e| anyhow!("{e}"))?
+                    .map_err(|e| anyhow!("{filename}: {e}"))?
             } else {
                 value
             };
@@ -229,10 +325,10 @@ impl Engine {
             let text = ctx
                 .json_stringify(value)
                 .catch(&ctx)
-                .map_err(|e| anyhow!("{e}"))?
+                .map_err(|e| anyhow!("{filename}: {e}"))?
                 .map(|s| s.to_string())
                 .transpose()
-                .map_err(|e| anyhow!("{e}"))?;
+                .map_err(|e| anyhow!("{filename}: {e}"))?;
             Ok(text
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null))
@@ -241,11 +337,15 @@ impl Engine {
         result
     }
     pub fn frame(&self, time: f64) -> Result<()> {
-        self.eval(&format!("__frame({time})"), 200)?;
+        self.eval_named(&format!("__frame({time})"), "field:frame", 200)?;
         Ok(())
     }
     pub fn event(&self, event: Value) -> Result<()> {
-        self.eval(&format!("__event({})", json!(event.to_string())), 500)?;
+        self.eval_named(
+            &format!("__event({})", json!(event.to_string())),
+            "field:event",
+            500,
+        )?;
         Ok(())
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
@@ -254,27 +354,35 @@ impl Engine {
 }
 
 pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -> Client {
+    spawn_with_session(device, queue, notice, PathBuf::from(".local/renderer.json"))
+}
+fn spawn_with_session(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    notice: Sender<Notice>,
+    session: PathBuf,
+) -> Client {
     let notice = Output::from(notice);
     let (tx, rx) = crossbeam_channel::unbounded::<Request>();
     std::thread::spawn(move || {
-        let source =
-            std::fs::read_to_string(".local/renderer.js").unwrap_or_else(|_| DEFAULT.into());
-        let mut engine = match Engine::new(
-            Gpu::new(device.clone(), queue.clone(), 960, 640),
-            &source,
-            notice.clone(),
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                notice.send(Notice::Error(format!("Saved renderer: {e}")));
-                match Engine::new(
-                    Gpu::new(device.clone(), queue.clone(), 960, 640),
-                    DEFAULT,
-                    notice.clone(),
-                ) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        notice.send(Notice::Error(e.to_string()));
+        let create = |script: &Script| {
+            Engine::from_script(
+                Gpu::new(device.clone(), queue.clone(), 960, 640),
+                script,
+                notice.clone(),
+            )
+        };
+        let mut engine = match Script::restore(&session).and_then(|script| create(&script)) {
+            Ok(engine) => engine,
+            Err(error) => {
+                notice.send(Notice::Error(format!("Saved renderer: {error}")));
+                match builtin_path("dots")
+                    .and_then(Script::read)
+                    .and_then(|script| create(&script))
+                {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        notice.send(Notice::Error(error.to_string()));
                         return;
                     }
                 }
@@ -301,32 +409,36 @@ pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -
                 let result = (|| -> Result<Value> {
                     match request.op.as_str() {
                         "install_renderer" => {
-                            let source =
-                                request.args["code"].as_str().context("code is required")?;
+                            let script = Script::from_args(&request.args)?;
                             let (w, h) = {
                                 let g = engine.gpu.borrow();
                                 (g.target.width, g.target.height)
                             };
-                            // Candidate setup and its first frame must succeed before replacing the live renderer.
-                            let candidate = Engine::new(
+                            // Read once and test the exact bytes that will be saved and activated.
+                            let candidate = Engine::from_script(
                                 Gpu::new(device.clone(), queue.clone(), w, h),
-                                source,
+                                &script,
                                 notice.clone(),
                             )?;
-                            write_file(".local/renderer.js", source.as_bytes())?;
+                            script.save(&session)?;
                             engine = candidate;
                             notice.send(Notice::Target(engine.gpu.borrow().target.clone()));
-                            Ok(json!({"installed":true,"width":w,"height":h}))
+                            Ok(json!({"installed":true,"path":script.path,"width":w,"height":h}))
                         }
-                        "evaluate_js" => engine.eval(
-                            &format!(
-                                "(async()=>{{ {} }})()",
-                                request.args["code"].as_str().unwrap_or("")
-                            ),
-                            5000,
-                        ),
+                        "evaluate_js" => {
+                            let script = match (request.args.get("path"), request.args.get("code"))
+                            {
+                                (Some(Value::String(path)), None) => Script::read(path)?,
+                                (None, Some(Value::String(code))) => Script {
+                                    path: "<evaluate_js>".into(),
+                                    code: code.clone(),
+                                },
+                                _ => anyhow::bail!("Provide exactly one of path or code"),
+                            };
+                            engine.run_script(&script, 5000)
+                        }
                         "get_runtime" => Ok(
-                            json!({"width":engine.gpu.borrow().target.width,"height":engine.gpu.borrow().target.height,"running":engine.running,"eventsRunning":engine.events_running,"state":engine.eval("api.state",500).unwrap_or(Value::Null),"source":engine.source,"events":events,"apiSource":"js/api.js","backend":"native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically"}),
+                            json!({"width":engine.gpu.borrow().target.width,"height":engine.gpu.borrow().target.height,"running":engine.running,"eventsRunning":engine.events_running,"state":engine.eval("api.state",500).unwrap_or(Value::Null),"source":engine.source,"sourcePath":engine.source_path,"events":events,"apiSource":"js/api.js","backend":"native QuickJS + wgpu; no DOM, Canvas2D, WebGL, screenshots sent automatically"}),
                         ),
                         "read_events" => Ok(json!(std::mem::take(&mut events))),
                         "read_console" => Ok(notice.read_console(&request.args)),
@@ -498,10 +610,16 @@ mod tests {
         let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let g = Gpu::headless(64, 64).unwrap();
         let (tx, rx) = crossbeam_channel::unbounded();
-        let client = spawn(g.device, g.queue, tx);
+        let session = PathBuf::from(".local/tests/recovery/renderer.json");
+        let _ = std::fs::remove_file(&session);
+        write_file(".local/tests/recovery/infinite.js", b"while(true){}").unwrap();
+        let client = spawn_with_session(g.device, g.queue, tx, session);
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let reply = client
-            .request("install_renderer", json!({"code":"while(true){}"}))
+            .request(
+                "install_renderer",
+                json!({"path":".local/tests/recovery/infinite.js"}),
+            )
             .recv_timeout(Duration::from_secs(10))
             .unwrap();
         assert_eq!(reply["ok"], false);
@@ -597,6 +715,147 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
         assert_eq!(from_js["result"]["entries"][0], entries[0]);
+        client
+            .request("shutdown", json!({}))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+    }
+    #[test]
+    fn file_install_evaluation_explicit_reload_and_source_locations() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let root = ".local/tests/script files";
+        let path = format!("{root}/desktop.js");
+        let eval_path = format!("{root}/update.js");
+        let session = PathBuf::from(format!("{root}/renderer.json"));
+        let _ = std::fs::remove_file(&session);
+        write_file(&path, b"api.state.fileCounter=1;\napi.onFrame(()=>{});").unwrap();
+        let g = Gpu::headless(64, 64).unwrap();
+        let (tx, _) = crossbeam_channel::unbounded();
+        let client = spawn_with_session(g.device, g.queue, tx, session.clone());
+        let call = |op: &str, args: Value| {
+            client
+                .request(op, args)
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+        };
+        let installed = call("install_renderer", json!({"path":path}));
+        assert_eq!(installed["ok"], true, "{installed}");
+        let absolute = std::fs::canonicalize(&path)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(installed["result"]["path"], absolute);
+        write_file(&path, b"api.state.fileCounter=10;\napi.onFrame(()=>{});").unwrap();
+        assert_eq!(
+            call(
+                "evaluate_js",
+                json!({"code":"return api.state.fileCounter"})
+            )["result"],
+            1,
+            "Edits must not execute automatically"
+        );
+        write_file(
+            &eval_path,
+            b"api.state.fileCounter += await Promise.resolve(2);\nreturn api.state.fileCounter;",
+        )
+        .unwrap();
+        assert_eq!(call("evaluate_js", json!({"path":eval_path}))["result"], 3);
+        assert_eq!(call("install_renderer", json!({"path":path}))["ok"], true);
+        assert_eq!(
+            call(
+                "evaluate_js",
+                json!({"code":"return api.state.fileCounter"})
+            )["result"],
+            10
+        );
+        // A bad edit remains on disk, but neither the live renderer nor its saved snapshot changes.
+        write_file(&path, b"// first line\nconst broken = ;\n").unwrap();
+        let failure = call("install_renderer", json!({"path":path}));
+        assert_eq!(failure["ok"], false);
+        assert!(
+            failure["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{absolute}:2")),
+            "{failure}"
+        );
+        let status = call("get_runtime", json!({}));
+        assert_eq!(status["result"]["sourcePath"], absolute);
+        assert!(status["result"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("fileCounter=10"));
+        assert_eq!(status["result"]["state"]["fileCounter"], 10);
+        let saved = Script::restore(&session).unwrap();
+        assert_eq!(saved.path, absolute);
+        assert!(saved.code.contains("fileCounter=10"));
+        write_file(
+            &eval_path,
+            b"// first line\n// second line\nthrow Error('file-eval-location');",
+        )
+        .unwrap();
+        let eval_absolute = std::fs::canonicalize(&eval_path)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let failure = call("evaluate_js", json!({"path":eval_path}));
+        assert!(
+            failure["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{eval_absolute}:3")),
+            "{failure}"
+        );
+        write_file(
+            &eval_path,
+            b"// first line\napi.onEvent(()=>{throw Error('file-event-location')});",
+        )
+        .unwrap();
+        assert_eq!(call("evaluate_js", json!({"path":eval_path}))["ok"], true);
+        call("event", json!({"type":"pointerdown","x":1,"y":1}));
+        let console = call("read_console", json!({}));
+        assert!(
+            console["result"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{eval_absolute}:2"))),
+            "{console}"
+        );
+        for args in [
+            json!({}),
+            json!({"path":eval_path,"code":"return 1"}),
+            json!({"path":format!("{root}/missing.js")}),
+        ] {
+            assert_eq!(call("evaluate_js", args)["ok"], false);
+        }
+        assert_eq!(
+            call("install_renderer", json!({"code":"api.state.changed=true"}))["ok"],
+            false
+        );
+        assert_eq!(
+            call(
+                "install_renderer",
+                json!({"path":format!("{root}/missing.js")})
+            )["ok"],
+            false
+        );
+        call("shutdown", json!({}));
+        // Reopening the saved session uses the last successful bytes, even with a broken file on disk.
+        let g = Gpu::headless(64, 64).unwrap();
+        let (tx, _) = crossbeam_channel::unbounded();
+        let client = spawn_with_session(g.device, g.queue, tx, session);
+        let status = client
+            .request("get_runtime", json!({}))
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(status["result"]["state"]["fileCounter"], 10);
+        assert_eq!(status["result"]["sourcePath"], absolute);
         client
             .request("shutdown", json!({}))
             .recv_timeout(Duration::from_secs(2))

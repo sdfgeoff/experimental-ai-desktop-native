@@ -21,10 +21,21 @@ The built executable is `target/debug/field-native`. The font, JavaScript API, a
 1. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
 2. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
 3. `/sdf` installs the SDF text/button demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
-4. `/inspect` opens the source editor and runtime logs. Apply tries a replacement renderer. `/resume` restarts frames after a runtime error.
+4. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
 5. `/load examples/sdf.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
 
-The current renderer is saved in `.local/renderer.js` and restored on launch. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove the two local files to discard the saved canvas and state.
+The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
+
+## File-based workflow
+
+1. Edit a normal project file, for example `renderers/desktop.js`, using the agent's shell/editor tools.
+2. Call `install_renderer({"path":"renderers/desktop.js"})`. The host reads that exact file once, tests setup and the first frame, then saves and activates those bytes. Installation accepts a path, rather than inline code.
+3. Call `read_console` to check errors. Filenames and source line numbers appear in stack traces, including later frame/input callbacks. `get_runtime` reports `sourcePath` and the installed `source` snapshot, which can differ from a file currently being edited.
+4. To run an update in the current renderer without resetting its GPU resources, call `evaluate_js({"path":"scripts/update-data.js"})`. Use `return` to return a tool result. For small inspections, `evaluate_js({"code":"return api.state"})` remains available. Supply exactly one of `path` or `code`.
+
+Paths can be absolute or relative to the workspace, including spaces. Asset paths in `api.files` also remain relative to the workspace. Files are not watched: a partially edited or broken file does not replace the running renderer, and restart restores the last successful snapshot. File-based evaluation changes the current runtime directly; its side effects are not rolled back if the script fails.
+
+[`examples/inspect-state.js`](examples/inspect-state.js) is a small file-based evaluation example. JavaScript module imports are not implemented; each script has its own async function scope and can share data or helpers through `api`.
 
 ## JavaScript contract
 
@@ -87,6 +98,6 @@ cargo test --locked
 ./run --agent-smoke
 ```
 
-Tests require a GPU adapter. They check compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
+Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
-`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.
+`--render` executes the same QuickJS/GPU path without opening a window. `--agent-smoke` uses the actual local Codex service: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model and saves the default renderer. No screenshot is supplied to the agent.

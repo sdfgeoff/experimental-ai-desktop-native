@@ -22,6 +22,7 @@ pub struct App {
     submitted: bool,
     inspector: bool,
     source: String,
+    source_path: String,
     logs: VecDeque<String>,
     pending: Vec<Receiver<Value>>,
     size: [u32; 2],
@@ -60,19 +61,32 @@ impl App {
             submitted: false,
             inspector: false,
             source: String::new(),
+            source_path: ".local/inspector.js".into(),
             logs: VecDeque::new(),
             pending: Vec::new(),
             size: [0, 0],
             buttons: 0,
             last_pointer: None,
         };
-        if let Some(code) = initial {
-            app.request("install_renderer", json!({"code":code}));
+        if let Some(path) = initial {
+            app.request("install_renderer", json!({"path":path}));
         }
         app
     }
     fn request(&mut self, op: &str, args: Value) {
         self.pending.push(self.runtime.request(op, args));
+    }
+    fn install_builtin(&mut self, name: &str) {
+        match runtime::builtin_path(name) {
+            Ok(path) => self.request("install_renderer", json!({"path":path})),
+            Err(error) => self.error = error.to_string(),
+        }
+    }
+    fn save_and_reload(&mut self) {
+        match runtime::write_file(&self.source_path, self.source.as_bytes()) {
+            Ok(()) => self.request("install_renderer", json!({"path":self.source_path})),
+            Err(error) => self.error = error.to_string(),
+        }
     }
     fn log(&mut self, s: String) {
         self.logs.push_back(s);
@@ -88,13 +102,13 @@ impl App {
         self.prompt.clear();
         match text.as_str(){
             "/new"=>{let _=self.agent.tx.send(CommandIn::New);self.response.clear();self.error.clear();},
-            "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.request("install_renderer",json!({"code":runtime::DEFAULT}));self.response.clear();self.error.clear();},
+            "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.install_builtin("dots");self.response.clear();self.error.clear();},
             "/inspect"=>{self.inspector = !self.inspector;self.request("get_runtime",json!({}));},
-            "/sdf"=>self.request("install_renderer",json!({"code":include_str!("../examples/sdf.js")})),
+            "/sdf"=>self.install_builtin("sdf"),
             "/resume"=>self.request("resume",json!({})),
             "/capture"=>self.request("capture_screen",json!({})),
             "/help"=>self.response="/new  /reset  /inspect  /sdf  /resume  /capture  /load PATH\nEnter to submit or steer; Shift+Enter for a newline.".into(),
-            _ if text.starts_with("/load ")=>{match std::fs::read_to_string(text[6..].trim()){Ok(code)=>self.request("install_renderer",json!({"code":code})),Err(e)=>self.error=e.to_string()}},
+            _ if text.starts_with("/load ")=>self.request("install_renderer",json!({"path":text[6..].trim()})),
             _=>{if !self.busy{self.response.clear();}self.error.clear();self.submitted=true;let _=self.agent.tx.send(CommandIn::Submit(text));},
         }
     }
@@ -162,6 +176,16 @@ impl App {
                 self.error = v["error"].as_str().unwrap_or("Runtime error").into();
             } else if let Some(source) = v["result"]["source"].as_str() {
                 self.source = source.into();
+                if let Some(path) = v["result"]["sourcePath"].as_str() {
+                    self.source_path = path.into();
+                }
+            } else if v["result"]["installed"] == true {
+                if let Some(path) = v["result"]["path"].as_str() {
+                    self.source_path = path.into();
+                }
+                if self.inspector {
+                    self.request("get_runtime", json!({}));
+                }
             } else if let Some(path) = v["result"]["path"].as_str() {
                 self.response = format!("Saved {path}");
             }
@@ -318,12 +342,16 @@ impl eframe::App for App {
                         if ui.button("Refresh").clicked() {
                             self.request("get_runtime", json!({}));
                         }
-                        if ui.button("Apply").clicked() {
-                            self.request("install_renderer", json!({"code":self.source}));
+                        if ui.button("Save and reload").clicked() {
+                            self.save_and_reload();
                         }
                         if ui.button("Resume").clicked() {
                             self.request("resume", json!({}));
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("File:");
+                        ui.text_edit_singleline(&mut self.source_path);
                     });
                     egui::ScrollArea::vertical()
                         .max_height(360.)

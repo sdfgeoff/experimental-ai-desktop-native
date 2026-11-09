@@ -18,7 +18,7 @@ fn main() -> Result<()> {
         return agent_smoke();
     }
     if let Some(i) = args.iter().position(|s| s == "--render") {
-        let source = std::fs::read_to_string(args.get(i + 1).context("--render needs a JS file")?)?;
+        let script = runtime::Script::read(args.get(i + 1).context("--render needs a JS file")?)?;
         let output = args
             .iter()
             .position(|s| s == "--output")
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(1);
         let (tx, _) = crossbeam_channel::unbounded();
-        let engine = runtime::Engine::new(gpu::Gpu::headless(960, 640)?, &source, tx)?;
+        let engine = runtime::Engine::from_script(gpu::Gpu::headless(960, 640)?, &script, tx)?;
         for i in 0..frames {
             engine.frame(i as f64 / 60.)?;
         }
@@ -43,8 +43,9 @@ fn main() -> Result<()> {
         .iter()
         .position(|s| s == "--renderer")
         .and_then(|i| args.get(i + 1))
-        .map(std::fs::read_to_string)
-        .transpose()?;
+        .map(runtime::Script::read)
+        .transpose()?
+        .map(|script| script.path);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
@@ -67,7 +68,7 @@ fn agent_smoke() -> Result<()> {
     let runtime = runtime::spawn(gpu.device, gpu.queue, tx);
     let (tx, events) = crossbeam_channel::unbounded();
     let agent = agent::spawn(runtime.clone(), tx);
-    agent.tx.send(agent::CommandIn::Submit("This is an integration smoke test. Read examples/dots.js and use install_renderer to install that exact code. Then use evaluate_js to return {answer:6*7,fontBytes:api.font.pixels.length,docs:api.help('gpu.submit').includes('Batched encoder')}. Then use evaluate_js to console.warn('NATIVE_CONSOLE_SMOKE') and read_console to verify that warning is recorded. Finally reply NATIVE_SMOKE_OK CONSOLE_OK plus the returned values. Do not change source files.".into()))?;
+    agent.tx.send(agent::CommandIn::Submit("This is an integration smoke test. Use install_renderer with path examples/dots.js to load the renderer from disk. Also use evaluate_js with path examples/inspect-state.js and include FILE_OK in your final reply. Then use evaluate_js to return {answer:6*7,fontBytes:api.font.pixels.length,docs:api.help('gpu.submit').includes('Batched encoder')}. Then use evaluate_js to console.warn('NATIVE_CONSOLE_SMOKE') and read_console to verify that warning is recorded. Finally reply NATIVE_SMOKE_OK CONSOLE_OK plus the returned values. Do not change source files.".into()))?;
     let start = Instant::now();
     let mut busy = false;
     let mut steered = false;
@@ -89,7 +90,8 @@ fn agent_smoke() -> Result<()> {
                             anyhow::ensure!(
                                 text.contains("NATIVE_SMOKE_OK")
                                     && text.contains("STEER_OK")
-                                    && text.contains("CONSOLE_OK"),
+                                    && text.contains("CONSOLE_OK")
+                                    && text.contains("FILE_OK"),
                                 "Agent did not return smoke marker: {text}"
                             );
                             println!();
