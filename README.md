@@ -36,11 +36,12 @@ Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values repl
 
 ## Use
 
-1. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
-2. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
-3. `/text` installs the default event-flux text/button demo. `/sdf` retains the legacy comparison demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
-4. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
-5. `/load .local/field/examples/text.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
+1. **Fast: off/on** beside the prompt toggles Codex fast mode for new turns, including canvas actions. It starts off each time Field opens and remains selected across `/new`, `/reset`, and reconnects. Changes during a running turn apply to the next turn; steering keeps the active turn’s speed. This sends `serviceTier: "fast"` (or `"default"` when off) to the installed Codex app-server.
+2. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
+3. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
+4. `/text` installs the default event-flux text/button demo. `/sdf` retains the legacy comparison demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
+5. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
+6. `/load .local/field/examples/text.js` loads JavaScript from disk. `/capture` writes the canvas to `.local/canvas.png`; it does not send it to Codex. `/help` lists commands.
 
 The last successful renderer is saved as a source snapshot and original filename in `.local/renderer.json`, then restored on launch. Edits on disk are only executed by an explicit reload. Existing `.local/renderer.js` snapshots from older versions are loaded when no new session file exists. Built-in dots/text/SDF scripts are materialized under `.local/builtin/` when selected. `api.save()` saves JSON in `.local/state.json`. Conversation history is managed by Codex; reopening Field starts a fresh agent conversation. Remove `.local/renderer.json`, any legacy `.local/renderer.js`, and `.local/state.json` to discard the saved canvas and state; authored script files remain on disk.
 

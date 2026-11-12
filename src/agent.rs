@@ -12,6 +12,7 @@ pub enum CommandIn {
     Submit(String),
     Semantic(Value),
     ConsoleError,
+    SetFastMode(bool),
     New,
     Stop,
     Shutdown,
@@ -103,6 +104,7 @@ struct Actor {
     stop_requested: bool,
     semantic: Vec<Value>,
     initialized: bool,
+    fast_mode: bool,
     thread: Option<String>,
     turn: Option<String>,
     starting: bool,
@@ -217,7 +219,7 @@ impl Actor {
                 self.call(
                     "start",
                     "turn/start",
-                    json!({"threadId":self.thread,"input":[{"type":"text","text":text}]}),
+                    json!({"threadId":self.thread,"input":[{"type":"text","text":text}],"serviceTier":if self.fast_mode { "fast" } else { "default" }}),
                     Some(text),
                 );
                 if self.pending.contains_key(&self.serial) {
@@ -431,6 +433,7 @@ pub fn spawn(runtime: runtime::Client, ui: Sender<Event>) -> Client {
             stop_requested: false,
             semantic: Vec::new(),
             initialized: false,
+            fast_mode: false,
             thread: None,
             turn: None,
             starting: false,
@@ -443,6 +446,7 @@ pub fn spawn(runtime: runtime::Client, ui: Sender<Event>) -> Client {
                     Ok(CommandIn::Submit(text))=>a.submit(text),
                     Ok(CommandIn::Semantic(event))=>{a.semantic.push(event);a.ensure();},
                     Ok(CommandIn::ConsoleError)=>a.console_error(),
+                    Ok(CommandIn::SetFastMode(enabled))=>a.fast_mode=enabled,
                     Ok(CommandIn::New)=>{if a.turn.is_some(){a.call("interrupt","turn/interrupt",json!({"threadId":a.thread,"turnId":a.turn}),None);}a.generation+=1;a.pending.retain(|_,p|p.kind=="init");a.semantic.clear();a.stop_requested=false;a.thread=None;a.turn=None;a.starting=false;a.starting_id=None;a.queue.clear();let _=a.ui.send(Event::Fresh);a.status();},
                     Ok(CommandIn::Stop)=>{a.queue.clear();a.semantic.clear();a.stop_requested=a.turn.is_some()||a.starting;a.pump();},
                     _=>break,
@@ -482,12 +486,61 @@ mod tests {
             stop_requested: false,
             semantic: Vec::new(),
             initialized: true,
+            fast_mode: false,
             thread: Some("thread".into()),
             turn: None,
             starting: false,
             starting_id: None,
             queue: VecDeque::new(),
         }
+    }
+    #[test]
+    fn fast_mode_changes_new_turn_requests_without_changing_steering() {
+        let mut a = actor();
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        a.server = Some(Server {
+            input: child.stdin.take().unwrap(),
+            child,
+        });
+        fn request(output: &mut impl BufRead) -> Value {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        a.submit("standard".into());
+        let wire = request(&mut output);
+        assert_eq!(wire["method"], "turn/start");
+        assert_eq!(wire["params"]["serviceTier"], "default");
+        a.message(
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"one"}}}),
+        );
+        a.fast_mode = true;
+        a.submit("steer".into());
+        let wire = request(&mut output);
+        assert_eq!(wire["method"], "turn/steer");
+        assert!(wire["params"].get("serviceTier").is_none());
+        a.message(
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"one"}}}),
+        );
+        a.semantic.push(json!({"type":"button"}));
+        a.pump();
+        let wire = request(&mut output);
+        assert_eq!(wire["method"], "turn/start");
+        assert_eq!(wire["params"]["serviceTier"], "fast");
+        a.message(
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"two"}}}),
+        );
+        a.fast_mode = false;
+        a.message(
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"two"}}}),
+        );
+        a.submit("standard again".into());
+        assert_eq!(request(&mut output)["params"]["serviceTier"], "default");
     }
     #[test]
     fn followup_waits_for_turn_id_and_semantic_events_wait_for_completion() {

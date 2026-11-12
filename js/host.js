@@ -5,7 +5,7 @@ let state={},hits=[],editHits=[],drag=null,scrolls={reply:0,source:0};
 const measure=(s,size)=>text.measure(s,size);
 const draw=(s,x,y,size=15,color=C.fg)=>text.draw(s,x*state.scale,y*state.scale,size*state.scale,color);
 const box=(x,y,w,h,c)=>text.box(x*state.scale,y*state.scale,w*state.scale,h*state.scale,c);
-function button(label,x,y,w,action){box(x,y,w,30,C.panel);draw(label,x+10,y+21,14,C.accent);hits.push({x,y,w,h:30,action});}
+function button(label,x,y,w,action,active=false){box(x,y,w,30,active?C.line:C.panel);draw(label,x+10,y+21,14,C.accent);hits.push({x,y,w,h:30,action});}
 function lines(s,max,size){
  let list=[],line='',width=0,start=0,at=0;
  for(const ch of s){const adv=measure(ch,size);if(ch==='\n'||(width+adv>max&&line)){list.push({text:line,start,end:at});line='';width=0;start=at;if(ch==='\n'){at+=ch.length;start=at;continue;}}
@@ -41,8 +41,9 @@ api.onFrame(()=>{
  box(0,top,w,1,C.line);let y=top+9;
  if(state.error){draw(state.error.slice(0,Math.max(20,Math.floor((w-90)/8))),16,y+16,14,C.error);button('Clear',w-80,y-2,64,'clear-error');y+=36;}
  if(state.response.text){editor('reply',state.response,12,y,w-24,state.replyHeight/state.scale,14,true);y+=state.replyHeight/state.scale+8;}
- const inputHeight=h-y-12,actions=state.busy?174:96;
+ const inputHeight=h-y-12,actions=state.busy?274:196;
  editor('prompt',state.prompt,12,y,w-actions-28,inputHeight,16);
+ button(state.fastMode?'Fast: on':'Fast: off',w-actions+2,y+5,88,'toggle-fast',state.fastMode);
  if(state.busy){button('Stop',w-170,y+5,68,'stop');}
  button(state.busy?'Steer':'Submit',w-94,y+5,80,'submit');
  text.render();

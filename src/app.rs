@@ -49,6 +49,7 @@ pub struct App {
     error: String,
     connected: bool,
     busy: bool,
+    fast_mode: bool,
     submitted: bool,
     pub inspector: bool,
     logs: VecDeque<String>,
@@ -96,6 +97,7 @@ impl App {
             error: String::new(),
             connected: false,
             busy: false,
+            fast_mode: false,
             submitted: false,
             inspector: false,
             logs: VecDeque::new(),
@@ -257,6 +259,10 @@ impl App {
             "submit" => {
                 self.submit();
                 self.focus = Focus::Prompt;
+            }
+            "toggle-fast" => {
+                self.fast_mode = !self.fast_mode;
+                let _ = self.agent.tx.send(CommandIn::SetFastMode(self.fast_mode));
             }
             "stop" => {
                 let _ = self.agent.tx.send(CommandIn::Stop);
@@ -466,7 +472,7 @@ impl App {
             let r = e.selection();
             json!({"text":e.text,"cursor":e.text[..e.cursor].encode_utf16().count(),"selection":[e.text[..r.start].encode_utf16().count(),e.text[..r.end].encode_utf16().count()]})
         }
-        let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
+        let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"fastMode":self.fast_mode,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
         let key = state.to_string();
         if key != self.state_key || self.host_dirty {
             self.host.eval(&format!("host.update({key})"), 1000)?;
@@ -496,6 +502,23 @@ mod tests {
         let mut app = App::new(gpu.device, gpu.queue, 960, 640).unwrap();
         let host = app.update(960, 640, 1., 0.).unwrap();
         assert_eq!(host.width, 960);
+        // Exercise the actual host hit regions in idle and busy layouts at HiDPI.
+        for (busy, enabled) in [(false, true), (true, false)] {
+            app.busy = busy;
+            app.update(960, 640, 1.25, 0.).unwrap();
+            let actions = if busy { 274. } else { 196. };
+            app.input(
+                json!({"type":"pointerdown","button":0,
+                "x":960. - (actions - 12.) * 1.25,
+                "y":app.canvas_height as f64 + 25. * 1.25}),
+                true,
+            );
+            app.update(960, 640, 1.25, 0.).unwrap();
+            assert_eq!(app.fast_mode, enabled);
+            assert!(app.state_key.contains(&format!("\"fastMode\":{enabled}")));
+        }
+        app.busy = false;
+        assert!(app.error.is_empty(), "{}", app.error);
         app.prompt.insert("/help");
         app.submit();
         assert!(app.response.text.contains("Shift+Enter"));
@@ -524,6 +547,15 @@ mod tests {
         assert_eq!(
             app.host.eval("api.text.method", 1000).unwrap(),
             "banded-event-flux"
+        );
+        let console = app.host.eval("api.readConsole({})", 1000).unwrap();
+        assert!(
+            console["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["level"] != "error"),
+            "{console}"
         );
     }
 }
