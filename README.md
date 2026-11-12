@@ -93,6 +93,8 @@ The agent is instructed to check the console after renderer changes and fix new 
 
 Raw pointer, wheel, keyboard, text, and resize events go to the local handler. Input wakes Codex through `api.emit()`; host error notices can also wake an idle agent. Explicit notifications arriving during a turn are batched for the next turn; prompt-bar followups steer immediately. Coordinates and frame dimensions are physical canvas pixels; time and delta are seconds. Keyboard `key` uses the logical character or winit named key; `code` reports the physical winit key. There is one frame handler and one event handler per installation.
 
+Desktop animation is paced by the window's display surface using FIFO VSync. After acquiring a surface image, the host requests one renderer frame and waits for its GPU submission before compositing and presenting it. There is no fixed desktop frame-rate timer; occluded or zero-size windows stop requesting frames, while the renderer worker continues accepting input and tools. Headless runtime clients retain a timer because they have no presentation surface. Each future display surface can supply its own frame requests; multi-surface rendering is not implemented yet.
+
 [`examples/dots.js`](examples/dots.js) shows shader rendering and uniform uploads. [`examples/text.js`](examples/text.js) shows the default GPU text renderer, local hit testing, state, and explicit action emission. [`examples/sdf.js`](examples/sdf.js) is the legacy SDF comparison.
 
 ## GPU and disk access

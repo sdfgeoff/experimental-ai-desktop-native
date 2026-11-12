@@ -68,7 +68,7 @@ pub struct App {
 impl App {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32) -> Result<Self> {
         let (tx, notices) = crossbeam_channel::unbounded();
-        let runtime = runtime::spawn(device.clone(), queue.clone(), tx);
+        let runtime = runtime::spawn_for_surface(device.clone(), queue.clone(), tx);
         let (tx, agent_events) = crossbeam_channel::unbounded();
         let agent = agent::spawn(runtime.clone(), tx);
         let (tx, host_notices) = crossbeam_channel::unbounded();
@@ -423,6 +423,13 @@ impl App {
             Ime::Disabled => self.ime_active = false,
             _ => {}
         }
+    }
+    pub fn render_canvas(&mut self) -> Result<()> {
+        self.runtime.frame()?;
+        // Resize and renderer replacement can publish a new target. Consume it
+        // only after this frame has been submitted, before composing the surface.
+        self.poll();
+        Ok(())
     }
     pub fn update(
         &mut self,

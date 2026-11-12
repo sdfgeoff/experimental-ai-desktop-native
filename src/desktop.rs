@@ -2,10 +2,7 @@
 use crate::app::{App, Focus};
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -43,6 +40,7 @@ struct Native {
     app: App,
     started: Instant,
     capture_host: bool,
+    occluded: bool,
 }
 impl Native {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self> {
@@ -78,7 +76,7 @@ impl Native {
             format: surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![format],
@@ -158,6 +156,7 @@ impl Native {
             app,
             started: Instant::now(),
             capture_host: false,
+            occluded: false,
         })
     }
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -183,16 +182,16 @@ impl Native {
             ],
         })
     }
+    fn drawable(&self) -> bool {
+        let size = self.window.inner_size();
+        !self.occluded && size.width > 0 && size.height > 0
+    }
     fn draw(&mut self) -> Result<()> {
-        if self.window.inner_size().width == 0 || self.window.inner_size().height == 0 {
+        if !self.drawable() {
             return Ok(());
         }
-        let host = self.app.update(
-            self.config.width,
-            self.config.height,
-            self.window.scale_factor(),
-            self.started.elapsed().as_secs_f64(),
-        )?;
+        // Acquisition supplies the surface's clock/backpressure. Do not render
+        // on a separate fixed-rate timer or queue work for unavailable images.
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -202,6 +201,13 @@ impl Native {
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        let host = self.app.update(
+            self.config.width,
+            self.config.height,
+            self.window.scale_factor(),
+            self.started.elapsed().as_secs_f64(),
+        )?;
+        self.app.render_canvas()?;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format),
             ..Default::default()
@@ -305,6 +311,7 @@ impl ApplicationHandler for Desktop {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => n.resize(size),
+            WindowEvent::Occluded(occluded) => n.occluded = occluded,
             WindowEvent::RedrawRequested => {
                 if let Err(e) = n.draw() {
                     self.error = Some(format!("{e:#}"));
@@ -348,11 +355,12 @@ impl ApplicationHandler for Desktop {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(n) = &self.native {
+        if let Some(n) = self.native.as_ref().filter(|n| n.drawable()) {
             n.window.request_redraw();
+            // FIFO presentation paces this surface at its display's refresh rate.
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(16),
-        ));
     }
 }

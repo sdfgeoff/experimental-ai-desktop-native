@@ -9,4 +9,4 @@ if [ "$#" -eq 1 ]; then
     esac
 fi
 cd "$project_dir"
-exec cargo run --locked --bin field-native -- "$@"
+exec cargo run --release --locked --bin field-native -- "$@"

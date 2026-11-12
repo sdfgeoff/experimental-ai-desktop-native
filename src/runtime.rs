@@ -109,11 +109,23 @@ pub enum Command {
 }
 pub enum HostCommand {
     Event(Value),
+    /// Render once for an acquired display surface, acknowledging GPU submission.
+    Frame,
     Capture(PathBuf),
     Resume,
     Shutdown,
 }
 impl Client {
+    pub fn frame(&self) -> Result<()> {
+        let answer = self
+            .host(HostCommand::Frame)
+            .recv()
+            .context("Renderer worker disconnected before rendering the surface frame")?;
+        if answer["ok"] != true {
+            anyhow::bail!("Surface frame: {}", answer["error"]);
+        }
+        Ok(())
+    }
     pub fn request(&self, name: &str, args: Value) -> Receiver<Value> {
         self.send(Command::Tool {
             name: name.into(),
@@ -450,11 +462,35 @@ impl Engine {
 pub fn spawn(device: wgpu::Device, queue: wgpu::Queue, notice: Sender<Notice>) -> Client {
     spawn_with_session(device, queue, notice, PathBuf::from(".local/renderer.json"))
 }
+/// The surface owner requests each frame after acquiring a vsynced surface image.
+/// There is no independent animation timer in this mode.
+pub fn spawn_for_surface(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    notice: Sender<Notice>,
+) -> Client {
+    spawn_with_clock(
+        device,
+        queue,
+        notice,
+        PathBuf::from(".local/renderer.json"),
+        true,
+    )
+}
 fn spawn_with_session(
     device: wgpu::Device,
     queue: wgpu::Queue,
     notice: Sender<Notice>,
     session: PathBuf,
+) -> Client {
+    spawn_with_clock(device, queue, notice, session, false)
+}
+fn spawn_with_clock(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    notice: Sender<Notice>,
+    session: PathBuf,
+    surface_driven: bool,
 ) -> Client {
     let notice = Output::from(notice);
     let (tx, rx) = crossbeam_channel::unbounded::<Request>();
@@ -511,8 +547,18 @@ fn spawn_with_session(
         let start = Instant::now();
         loop {
             let tick = Instant::now();
+            // Surface-driven workers sleep until input, a tool, or a presentation
+            // request arrives. Tools and input still work while no surface draws.
+            let mut first = if surface_driven {
+                match rx.recv() {
+                    Ok(request) => Some(request),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
             for _ in 0..128 {
-                let request = match rx.try_recv() {
+                let request = match first.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                     Ok(r) => r,
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return,
@@ -532,6 +578,17 @@ fn spawn_with_session(
                 let result = (|| -> Result<Value> {
                     match request.command {
                         Command::Tool { name, args } => registry.execute(&name, args),
+                        Command::Host(HostCommand::Frame) => {
+                            if engine.borrow().running {
+                                let frame = engine.borrow().frame(start.elapsed().as_secs_f64());
+                                if let Err(error) = frame {
+                                    engine.borrow_mut().running = false;
+                                    notice.send(Notice::Error(format!("Renderer paused: {error}")));
+                                }
+                            }
+                            engine.borrow_mut().poll_gpu_validation(&notice);
+                            Ok(Value::Null)
+                        }
                         Command::Host(HostCommand::Capture(path)) => {
                             write_file(
                                 path.to_str().context("Capture path must be UTF-8")?,
@@ -596,7 +653,7 @@ fn spawn_with_session(
                 };
                 let _ = request.reply.send(answer);
             }
-            if engine.borrow().running {
+            if !surface_driven && engine.borrow().running {
                 let frame = engine.borrow().frame(start.elapsed().as_secs_f64());
                 if let Err(e) = frame {
                     engine.borrow_mut().running = false;
@@ -604,7 +661,10 @@ fn spawn_with_session(
                 }
             }
             engine.borrow_mut().poll_gpu_validation(&notice);
-            std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
+            // Headless clients have no display surface to provide a clock.
+            if !surface_driven {
+                std::thread::sleep(Duration::from_millis(16).saturating_sub(tick.elapsed()));
+            }
         }
     });
     Client { tx }
@@ -834,6 +894,58 @@ mod tests {
             .unwrap()
             .into_rgba8();
         assert!(image.pixels().filter(|p| p[0] > 150 && p[1] > 150).count() > 1000);
+    }
+    #[test]
+    fn surface_clock_renders_only_requested_frames_and_handles_idle_input() {
+        let _lock = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Gpu::headless(64, 64).unwrap();
+        let (tx, _) = crossbeam_channel::unbounded();
+        let session = PathBuf::from(".local/tests/surface-clock/renderer.json");
+        let _ = std::fs::remove_file(&session);
+        let client = spawn_with_clock(g.device, g.queue, tx, session, true);
+        let eval = |code: &str| {
+            let answer = client
+                .request("evaluate_js", json!({"code":code}))
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(answer["ok"], true, "{answer}");
+            answer["result"].clone()
+        };
+        eval("globalThis.frames=0;globalThis.inputs=0;globalThis.times=[];api.onFrame(({time})=>{frames++;times.push(time)});api.onEvent(()=>inputs++);");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(eval("return frames"), 0, "No autonomous animation timer");
+        let answer = client
+            .host(HostCommand::Event(
+                json!({"type":"resize","width":128,"height":96}),
+            ))
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(eval("return inputs"), 1, "Input works without presentation");
+        for _ in 0..5 {
+            let answer = client
+                .host(HostCommand::Frame)
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(answer["ok"], true);
+        }
+        assert_eq!(eval("return {frames,width:api.width,height:api.height,monotonic:times.every((t,i)=>!i||t>=times[i-1])}"), json!({"frames":5,"width":128,"height":96,"monotonic":true}));
+        eval("api.onFrame(()=>{throw Error('surface-clock-failure')})");
+        client.frame().unwrap();
+        assert_eq!(eval("return 6*7"), 42, "Tools survive a failed frame");
+        eval("api.onFrame(()=>frames++)");
+        client.frame().unwrap();
+        assert_eq!(eval("return frames"), 5, "Failed animation stays paused");
+        client
+            .host(HostCommand::Resume)
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        client.frame().unwrap();
+        assert_eq!(eval("return frames"), 6);
+        client
+            .host(HostCommand::Shutdown)
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
     }
     #[test]
     fn failed_install_preserves_canvas_and_worker_recovers() {
