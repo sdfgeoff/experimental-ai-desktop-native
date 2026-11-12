@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod desktop;
 mod editor;
+mod speech;
 use anyhow::{Context, Result};
 
 fn main() -> Result<()> {

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+phonon = { package = "phonon-rs", path = "vendor/phonon", default-features = false, features = ["mic"] }
 winit = "0.30.13"
 arboard = { version = "3.6.1", default-features = false }
 anyhow = "1"
@@ -27,3 +28,15 @@ incremental = false
 
 [dev-dependencies]
 jsonschema = { version = "0.61.0", default-features = false }
+
+# Candle CPU inference needs optimized matrix kernels in debug/test builds too.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test.package."*"]
+opt-level = 3
+
+# Candle 0.11.0 enables the C Oniguruma regex backend by default.
+# Use the same Rust backend as upstream Candle 0.11.1 instead.
+[patch.crates-io]
+candle-core = { path = "vendor/candle-core" }

@@ -348,6 +348,7 @@ impl ApplicationHandler for Desktop {
                 n.app.input(json!({"type":"wheel","x":n.app.pointer[0],"y":n.app.pointer[1],"deltaX":x,"deltaY":y}),host);
             }
             WindowEvent::Focused(false) => {
+                n.app.focus_lost();
                 n.app.buttons = 0;
                 n.app.input(json!({"type":"pointerup","buttons":0,"button":0,"x":n.app.pointer[0],"y":n.app.pointer[1]}),n.capture_host);
             }

@@ -41,9 +41,20 @@ api.onFrame(()=>{
  box(0,top,w,1,C.line);let y=top+9;
  if(state.error){draw(state.error.slice(0,Math.max(20,Math.floor((w-90)/8))),16,y+16,14,C.error);button('Clear',w-80,y-2,64,'clear-error');y+=36;}
  if(state.response.text){editor('reply',state.response,12,y,w-24,state.replyHeight/state.scale,14,true);y+=state.replyHeight/state.scale+8;}
- const inputHeight=h-y-12,actions=state.busy?274:196;
+ if(state.speechStatus){
+  const label=state.speechStatus==='finishing'?'Finishing…':state.speechStatus==='starting'?'Opening microphone…':'Recording · Ctrl+Space to talk · click End to finish';
+  const preview=state.speechPartial||label;
+  draw(preview.slice(0,Math.max(10,Math.floor((w-32)/8))),16,y+17,13,C.accent);y+=26;
+ }
+ const inputHeight=h-y-12,actions=state.busy?340:262;
  editor('prompt',state.prompt,12,y,w-actions-28,inputHeight,16);
- button(state.fastMode?'Fast: on':'Fast: off',w-actions+2,y+5,88,'toggle-fast',state.fastMode);
+ const fastX=w-actions+2,fastY=y+5;
+ // A tickbox, with the complete label as its click target.
+ box(fastX+3,fastY+7,16,16,C.line);box(fastX+5,fastY+9,12,12,C.bg);
+ if(state.fastMode)draw('✓',fastX+4,fastY+21,16,C.accent);
+ draw('Fast',fastX+26,fastY+21,14,C.accent);
+ hits.push({x:fastX,y:fastY,w:70,h:30,action:'toggle-fast'});
+ button(state.speechStatus==='finishing'?'Wait':state.speechStatus?'End':'Record',fastX+74,fastY,78,'toggle-voice',!!state.speechStatus);
  if(state.busy){button('Stop',w-170,y+5,68,'stop');}
  button(state.busy?'Steer':'Submit',w-94,y+5,80,'submit');
  text.render();

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build-time only: the resulting executable contains the complete model.
+set -eu
+cd "$(dirname "$0")/.."
+model_dir=.local/models
+archive=phonon-2.bps.tar.zst
+checksum=98125795b6dda72f5c6eee9ba33d19815df65dcb18b50a357bf9f73c9935309e
+revision=3e6ab3a81d73b4d424ff34cc72535deb606378ef
+mkdir -p "$model_dir"
+if ! (cd "$model_dir" && printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status); then
+    curl --fail --location --retry 3 "https://huggingface.co/FermionResearch/Phonon-2/resolve/$revision/$archive" -o "$model_dir/$archive.part"
+    (cd "$model_dir" && printf '%s  %s.part\n' "$checksum" "$archive" | sha256sum --check)
+    mv "$model_dir/$archive.part" "$model_dir/$archive"
+fi

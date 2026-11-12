@@ -7,6 +7,7 @@ This is an independent repository beside `experimental-ai-dekstop`. The browser 
 ## Run
 
 ```sh
+./tools/prepare-speech-model
 ./run
 ```
 
@@ -14,7 +15,7 @@ The first build downloads Rust dependencies. The pinned toolchain is Rust 1.94.1
 
 The canvas starts with spinning dots. Codex starts lazily when you submit a message or the renderer explicitly emits an action. It uses the installed `codex app-server` and your existing Codex login. Set `CODEX_BIN` to select another executable. Node is not part of Field; an installed Codex launcher may independently use Node.
 
-The built executable is `target/debug/field-native`. The font, JavaScript API, and default renderer are embedded in it. Its only optional argument is a config-file path:
+The development launcher builds `target/release/field-native`. The font, JavaScript API, default renderer, and speech model are embedded in it. Its only optional argument is a config-file path:
 
 ```sh
 ./run /path/to/config.json
@@ -36,8 +37,8 @@ Field respects `XDG_CONFIG_HOME` and `XDG_DATA_HOME`: their absolute values repl
 
 ## Use
 
-1. **Fast: off/on** beside the prompt toggles Codex fast mode for new turns, including canvas actions. It starts off each time Field opens and remains selected across `/new`, `/reset`, and reconnects. Changes during a running turn apply to the next turn; steering keeps the active turn’s speed. This sends `serviceTier: "fast"` (or `"default"` when off) to the installed Codex app-server.
-2. Enter submits; Shift+Enter inserts a newline. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
+1. The **Fast tickbox** beside the prompt toggles Codex fast mode for new turns, including canvas actions. It starts off each time Field opens and remains selected across `/new`, `/reset`, and reconnects. Changes during a running turn apply to the next turn; steering keeps the active turn’s speed. This sends `serviceTier: "fast"` (or `"default"` when off) to the installed Codex app-server.
+2. Enter submits; Shift+Enter inserts a newline. Hold **Ctrl+Space** in the prompt for push-to-talk, or click **Record** / **End** to toggle recording. Partial speech appears above the prompt; finished phrases insert at the current selection without submitting. Recording stops on focus loss or Escape, and is limited to two minutes per session. Wait for finishing before submitting. During a turn, Submit becomes Steer and sends your followup to the active turn. Stop interrupts it, including when submitted during turn startup.
 3. `/new` creates a fresh Codex conversation and keeps the canvas. `/reset` also restores the spinning dots.
 4. `/text` installs the default event-flux text/button demo. `/sdf` retains the legacy comparison demo. Clicking its button updates local state and explicitly notifies Codex. Clicking elsewhere stays local.
 5. `/inspect` opens the source editor and runtime logs. Save and reload writes the displayed file, then tries a replacement renderer. The filename field also allows saving to a new path. `/resume` restarts frames after a runtime error.
@@ -54,6 +55,7 @@ The executable embeds the GPU API implementation/documentation, bundled examples
 To install a binary that runs independently of the checkout:
 
 ```sh
+./tools/prepare-speech-model
 cargo build --release --locked --bin field-native
 install -Dm755 target/release/field-native ~/.local/bin/field-native
 ```
@@ -159,8 +161,18 @@ cargo run --locked --example render -- examples/text.js .local/text.png 2
 cargo test --locked codex_smoke -- --ignored --test-threads=1
 ```
 
-The native host supports UTF-8 caret navigation, selection, Ctrl+A/C/X/V clipboard shortcuts, Shift+Enter newlines, Enter submit/steer, IME commits, mouse-wheel scrolling, and F1 source inspection. Canvas input keeps physical-pixel coordinates and pointer capture during drags. The inspector replaces the canvas while open and provides an editable path/source, Reload, and runtime logs.
+Before running checks in a fresh checkout, run `./tools/prepare-speech-model`. For the recorded speech fixture check, set `FIELD_SPEECH_TEST_AUDIO` to a local WAV recording of the JFK “ask not” passage.
+
+The native host supports UTF-8 caret navigation, selection, Ctrl+A/C/X/V clipboard shortcuts, Shift+Enter newlines, Ctrl+Space push-to-talk, Enter submit/steer, IME commits, mouse-wheel scrolling, and F1 source inspection. Canvas input keeps physical-pixel coordinates and pointer capture during drags. The inspector replaces the canvas while open and provides an editable path/source, Reload, and runtime logs.
 
 Tests require a GPU adapter. They check explicit file reload, filename/line reporting, saved-source recovery, file evaluation, compute readback, binary files and uploads, font rendering, explicit action emission, JavaScript interruption, failed-install recovery, Enter/Shift+Enter behavior, startup steering, deferred interface actions, stale responses, and startup cancellation. GPU tests serialize adapter creation/teardown to avoid driver lifecycle races in parallel tests.
 
 The `render` Cargo example is a developer utility that executes the same QuickJS/GPU path without opening a window; its arguments are script path, output PNG, and optional frame count. These are not Field application flags. The ignored `codex_smoke` test uses the actual local Codex service in an isolated workspace: it installs the dots example by path, runs the inspection example by path, evaluates the native API, checks virtual console access, and verifies a followup submitted during startup. It uses the normal account/model. Run it explicitly with one test thread; no screenshot is supplied to the agent.
+
+## Offline speech input
+
+1. Run `./tools/prepare-speech-model` once before building from a fresh checkout. This downloads and verifies the pinned Fermion Research Phonon-2 archive (SHA-256 `98125795b6dda72f5c6eee9ba33d19815df65dcb18b50a357bf9f73c9935309e`) into `.local/models`. The model is deliberately excluded from Git.
+2. Normal builds embed the complete compressed model with `include_bytes!`. The installed `field-native` executable needs no model files or model download, including on first use. No speech server or Python is required. The archive adds about 156 MiB to the binary; CPU inference expands weights to f32 and uses several GiB of RAM, loaded lazily on first speech.
+3. Speech uses the vendored Apache-2.0 `phonon-rs` 0.1.3 Candle implementation with Rust FFT, resampling, and `ruzstd` decompression. Microphone capture uses cpal and the OS audio service (PulseAudio/PipeWire on Linux). These normal OS dependencies still apply; this is a single application executable, not a fully static libc/audio stack.
+4. Streaming is phrase-based repeated decoding, not a causal encoder stream: partial hypotheses replace one another, silence finalizes a phrase, and a 30-second cap bounds each phrase. Audio stays local. Capture and inference run on separate workers so model loading and decoding do not freeze the UI. Short noise-only input is discarded.
+5. Model weights: Fermion Research, Phonon-2, derived from NVIDIA Parakeet TDT 0.6B v3, CC-BY-4.0. Attribution and licence are in `assets/phonon-2` and included in the executable (view with `/speech-info`). Model source: https://huggingface.co/FermionResearch/Phonon-2/tree/3e6ab3a81d73b4d424ff34cc72535deb606378ef. Rust runtime source and local changes: `vendor/phonon/README.md`.

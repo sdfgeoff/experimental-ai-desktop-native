@@ -36,6 +36,27 @@ impl Editor {
         self.text.replace_range(range, s);
         self.anchor = None;
     }
+    /// Insert a finished speech segment at the current selection, preserving typed text.
+    pub fn dictate(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let range = self.selection();
+        let before = self.text[..range.start].chars().next_back();
+        let after = self.text[range.end..].chars().next();
+        let prefix = if before.is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        let suffix = if after.is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        self.insert(&format!("{prefix}{text}{suffix}"));
+    }
     pub fn backspace(&mut self) {
         if self.selection().is_empty() && self.cursor > 0 {
             self.anchor = Some(self.text[..self.cursor].char_indices().last().unwrap().0);
@@ -118,6 +139,22 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictation_preserves_typed_text_and_unicode_selection() {
+        let mut e = Editor::default();
+        e.insert("café tail");
+        e.position(5, false);
+        e.dictate("Hello.");
+        assert_eq!(e.text, "café Hello. tail");
+        e.dictate("Next.");
+        assert_eq!(e.text, "café Hello. Next. tail");
+        e.position(0, false);
+        e.position(5, true);
+        e.dictate("Replacement");
+        assert_eq!(e.text, "Replacement Hello. Next. tail");
+        e.dictate("  ");
+        assert_eq!(e.text, "Replacement Hello. Next. tail");
+    }
     #[test]
     fn unicode_selection_and_deletion() {
         let mut e = Editor::default();

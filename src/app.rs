@@ -1,6 +1,7 @@
 use crate::{
     agent::{self, CommandIn},
     editor::Editor,
+    speech,
 };
 use anyhow::Result;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -51,6 +52,12 @@ pub struct App {
     busy: bool,
     fast_mode: bool,
     submitted: bool,
+    speech: speech::Client,
+    speech_session: u64,
+    speech_status: String,
+    speech_partial: String,
+    push_to_talk: bool,
+    voice_space_held: bool,
     pub inspector: bool,
     logs: VecDeque<String>,
     pending: Vec<Receiver<Value>>,
@@ -99,6 +106,12 @@ impl App {
             busy: false,
             fast_mode: false,
             submitted: false,
+            speech: speech::Client::new(),
+            speech_session: 0,
+            speech_status: String::new(),
+            speech_partial: String::new(),
+            push_to_talk: false,
+            voice_space_held: false,
             inspector: false,
             logs: VecDeque::new(),
             pending: vec![],
@@ -138,13 +151,41 @@ impl App {
             self.logs.pop_front();
         }
     }
+    fn start_voice(&mut self) {
+        if !self.speech_status.is_empty() {
+            return;
+        }
+        self.speech_session += 1;
+        self.speech_status = "starting".into();
+        self.speech_partial.clear();
+        self.focus = Focus::Prompt;
+        self.speech.start(self.speech_session);
+        self.host_dirty = true;
+    }
+    pub fn focus_lost(&mut self) {
+        self.stop_voice();
+        self.voice_space_held = false;
+    }
+    pub fn stop_voice(&mut self) {
+        self.push_to_talk = false;
+        if matches!(self.speech_status.as_str(), "starting" | "listening") {
+            self.speech.stop();
+            self.speech_status = "finishing".into();
+            self.host_dirty = true;
+        }
+    }
     fn submit(&mut self) {
+        if !self.speech_status.is_empty() {
+            self.stop_voice();
+            return;
+        }
         let text = self.prompt.text.trim().to_string();
         if text.is_empty() {
             return;
         }
         self.prompt.set(String::new());
         match text.as_str(){
+            "/speech-info"=>self.response.set(speech::info()),
             "/new"=>{let _=self.agent.tx.send(CommandIn::New);self.response.set(String::new());self.error.clear();},
             "/reset"=>{let _=self.agent.tx.send(CommandIn::New);self.install_builtin("dots");self.response.set(String::new());self.error.clear();},
             "/inspect"=>{self.inspector = !self.inspector;self.request("get_runtime",json!({}));},
@@ -152,12 +193,54 @@ impl App {
             "/sdf"=>self.install_builtin("sdf"),
             "/resume"=>self.request_host(HostCommand::Resume),
             "/capture"=>self.request_host(HostCommand::Capture(".local/canvas.png".into())),
-            "/help"=>self.response.set("/new  /reset  /inspect  /text  /sdf  /resume  /capture  /load PATH\nEnter: submit/steer; Shift+Enter: newline. F1: inspector. Ctrl+A/C/X/V: select/copy/cut/paste.".into()),
+            "/help"=>self.response.set("/new  /reset  /inspect  /text  /sdf  /resume  /capture  /load PATH\nEnter: submit/steer; Shift+Enter: newline. Hold Ctrl+Space: push-to-talk; Record: toggle dictation. Speech stays in the draft until submitted. F1: inspector. Ctrl+A/C/X/V: select/copy/cut/paste.".into()),
             _ if text.starts_with("/load ")=>self.request("install_renderer",json!({"path":text[6..].trim()})),
             _=>{if !self.busy{self.response.set(String::new());}self.error.clear();self.submitted=true;let _=self.agent.tx.send(CommandIn::Submit(text));},
         }
     }
+    fn speech_event(&mut self, event: speech::Event) {
+        match event {
+            speech::Event::Listening(id) if id == self.speech_session => {
+                if self.speech_status == "starting" {
+                    self.speech_status = "listening".into();
+                }
+            }
+            speech::Event::Text {
+                session,
+                text,
+                final_segment,
+            } if session == self.speech_session => {
+                if final_segment {
+                    self.prompt.dictate(&text);
+                    self.speech_partial.clear();
+                } else {
+                    self.speech_partial = text;
+                }
+            }
+            speech::Event::Finishing(id) if id == self.speech_session => {
+                self.speech_status = "finishing".into();
+                self.push_to_talk = false;
+            }
+            speech::Event::Done(id) if id == self.speech_session => {
+                self.speech_status.clear();
+                self.speech_partial.clear();
+                self.push_to_talk = false;
+            }
+            speech::Event::Error(id, error) if id == self.speech_session => {
+                self.speech.stop();
+                self.speech_session += 1; // Ignore queued results from the failed recording.
+                self.speech_status.clear();
+                self.speech_partial.clear();
+                self.push_to_talk = false;
+                self.error = error;
+            }
+            _ => {}
+        }
+    }
     fn poll(&mut self) {
+        while let Ok(event) = self.speech.events.try_recv() {
+            self.speech_event(event);
+        }
         while let Ok(n) = self.notices.try_recv() {
             match n {
                 Notice::Target(target) => {
@@ -260,6 +343,13 @@ impl App {
                 self.submit();
                 self.focus = Focus::Prompt;
             }
+            "toggle-voice" => {
+                if self.speech_status.is_empty() {
+                    self.start_voice();
+                } else {
+                    self.stop_voice();
+                }
+            }
             "toggle-fast" => {
                 self.fast_mode = !self.fast_mode;
                 let _ = self.agent.tx.send(CommandIn::SetFastMode(self.fast_mode));
@@ -296,9 +386,48 @@ impl App {
             Key::Unidentified(_) => "Unidentified".into(),
         }
     }
+    fn voice_key(&mut self, key: &Key, pressed: bool, repeat: bool, control: bool) -> bool {
+        // Consume the whole Space press even if Control is released first.
+        if self.voice_space_held && *key == Key::Named(NamedKey::Space) {
+            if !pressed {
+                self.voice_space_held = false;
+                if self.push_to_talk {
+                    self.stop_voice();
+                }
+            }
+            return true;
+        }
+        // Release is handled before focus routing, including when modifiers change first.
+        if self.push_to_talk
+            && !pressed
+            && matches!(*key, Key::Named(NamedKey::Space | NamedKey::Control))
+        {
+            self.stop_voice();
+            return true;
+        }
+        if self.focus == Focus::Prompt && *key == Key::Named(NamedKey::Space) && control {
+            if pressed {
+                self.voice_space_held = true;
+            }
+            if pressed && !repeat && self.speech_status.is_empty() {
+                self.start_voice();
+                self.push_to_talk = true;
+            }
+            return true;
+        }
+        false
+    }
     pub fn key(&mut self, event: KeyEvent) {
         let pressed = event.state == ElementState::Pressed;
         let mods = self.modifiers.state();
+        if self.voice_key(
+            &event.logical_key,
+            pressed,
+            event.repeat,
+            mods.control_key(),
+        ) {
+            return;
+        }
         if pressed && event.logical_key == Key::Named(NamedKey::F1) {
             self.inspector = !self.inspector;
             if self.inspector {
@@ -384,6 +513,7 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Escape) => {
+                self.stop_voice();
                 self.inspector = false;
                 self.focus = Focus::Prompt;
             }
@@ -456,6 +586,11 @@ impl App {
         };
         let host_height = (input_lines * 23.
             + 40.
+            + if self.speech_status.is_empty() {
+                0.
+            } else {
+                26.
+            }
             + if self.error.is_empty() { 0. } else { 36. }
             + if reply > 0. { reply + 8. } else { 0. })
             * scale;
@@ -479,7 +614,7 @@ impl App {
             let r = e.selection();
             json!({"text":e.text,"cursor":e.text[..e.cursor].encode_utf16().count(),"selection":[e.text[..r.start].encode_utf16().count(),e.text[..r.end].encode_utf16().count()]})
         }
-        let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"fastMode":self.fast_mode,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
+        let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"fastMode":self.fast_mode,"speechStatus":self.speech_status,"speechPartial":self.speech_partial,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
         let key = state.to_string();
         if key != self.state_key || self.host_dirty {
             self.host.eval(&format!("host.update({key})"), 1000)?;
@@ -513,7 +648,7 @@ mod tests {
         for (busy, enabled) in [(false, true), (true, false)] {
             app.busy = busy;
             app.update(960, 640, 1.25, 0.).unwrap();
-            let actions = if busy { 274. } else { 196. };
+            let actions = if busy { 340. } else { 262. };
             app.input(
                 json!({"type":"pointerdown","button":0,
                 "x":960. - (actions - 12.) * 1.25,
@@ -526,7 +661,60 @@ mod tests {
         }
         app.busy = false;
         assert!(app.error.is_empty(), "{}", app.error);
-        app.prompt.insert("/help");
+        // Live hypotheses never duplicate or submit draft text; stale sessions are ignored.
+        app.speech_session = 7;
+        app.speech_status = "listening".into();
+        app.prompt.set("Typed draft".into());
+        app.speech_event(speech::Event::Text {
+            session: 6,
+            text: "stale".into(),
+            final_segment: true,
+        });
+        app.speech_event(speech::Event::Text {
+            session: 7,
+            text: "Live phrase".into(),
+            final_segment: false,
+        });
+        assert_eq!(app.prompt.text, "Typed draft");
+        assert_eq!(app.speech_partial, "Live phrase");
+        app.update(960, 640, 1.25, 0.).unwrap();
+        if let Some(path) = std::env::var_os("FIELD_HOST_PREVIEW") {
+            std::fs::write(path, app.host.snapshot().unwrap()).unwrap();
+        }
+        // Clicking the actual End control stops capture without submitting.
+        app.input(
+            json!({"type":"pointerdown","button":0,
+            "x":960. - (262. - 100.) * 1.25,
+            "y":app.canvas_height as f64 + 55. * 1.25}),
+            true,
+        );
+        app.update(960, 640, 1.25, 0.).unwrap();
+        assert_eq!(app.speech_status, "finishing");
+        app.submit();
+        assert_eq!(app.prompt.text, "Typed draft");
+        app.speech_event(speech::Event::Text {
+            session: 7,
+            text: "Final phrase.".into(),
+            final_segment: true,
+        });
+        app.speech_event(speech::Event::Done(7));
+        assert_eq!(app.prompt.text, "Typed draft Final phrase.");
+        assert!(app.speech_status.is_empty());
+        assert!(app.speech_partial.is_empty());
+        // Releasing Control still stops PTT after focus/modifier changes.
+        app.speech_status = "listening".into();
+        app.push_to_talk = true;
+        app.voice_space_held = true;
+        app.focus = Focus::Canvas;
+        assert!(app.voice_key(&Key::Named(NamedKey::Control), false, false, false));
+        assert_eq!(app.speech_status, "finishing");
+        assert!(app.voice_key(&Key::Named(NamedKey::Space), true, true, false));
+        assert!(app.voice_key(&Key::Named(NamedKey::Space), false, false, false));
+        assert!(!app.voice_space_held);
+        app.speech_event(speech::Event::Done(7));
+        app.focus = Focus::Prompt;
+        assert!(!app.voice_key(&Key::Named(NamedKey::Enter), true, false, false));
+        app.prompt.set("/help".into());
         app.submit();
         assert!(app.response.text.contains("Shift+Enter"));
         assert!(app.prompt.text.is_empty());
