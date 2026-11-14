@@ -5,6 +5,31 @@ let state={},hits=[],editHits=[],drag=null,scrolls={reply:0,source:0};
 const measure=(s,size)=>text.measure(s,size);
 const draw=(s,x,y,size=15,color=C.fg)=>text.draw(s,x*state.scale,y*state.scale,size*state.scale,color);
 const box=(x,y,w,h,c)=>text.box(x*state.scale,y*state.scale,w*state.scale,h*state.scale,c);
+// Draw small icons from geometry: the bundled text font has no symbol glyphs.
+const segment=(x,y,ax,ay,bx,by)=>{const dx=bx-ax,dy=by-ay,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy)));return Math.hypot(x-ax-t*dx,y-ay-t*dy);};
+function shape(x,y,w,h,distanceAt,color=C.accent){
+ const scale=state.scale;
+ for(let py=0;py<Math.ceil(h*scale);py++)for(let px=0;px<Math.ceil(w*scale);px++){
+  const u=(px+.5)/scale,v=(py+.5)/scale;
+  const distance=distanceAt(u,v);
+  const coverage=Math.max(0,Math.min(1,.5-distance*scale));
+  if(coverage)text.box(x*scale+px,y*scale+py,1,1,[color[0],color[1],color[2],color[3]*coverage]);
+ }
+}
+function icon(name,x,y){
+ shape(x,y,16,name==='tick'?16:22,(u,v)=>name==='tick'
+   ?Math.min(segment(u,v,2.5,8,6,11.5),segment(u,v,6,11.5,13.5,3.5))-1.1
+   :Math.min(segment(u,v,8,4,8,9)-3,
+     v>=9?Math.abs(Math.hypot(u-8,v-9)-6)-.8:Math.min(segment(u,v,2,7,2,9),segment(u,v,14,7,14,9))-.8,
+     segment(u,v,8,15,8,20)-.8,segment(u,v,4,20,12,20)-.8));
+}
+function spinner(x,y,time){
+ for(let i=0;i<10;i++){
+  const phase=i/10,angle=(phase+time)*Math.PI*2;
+  shape(x+7+Math.cos(angle)*6,y+7+Math.sin(angle)*6,4,4,
+   (u,v)=>Math.hypot(u-2,v-2)-1.4,[...C.accent.slice(0,3),.2+.8*phase]);
+ }
+}
 function button(label,x,y,w,action,active=false){box(x,y,w,30,active?C.line:C.panel);draw(label,x+10,y+21,14,C.accent);hits.push({x,y,w,h:30,action});}
 function lines(s,max,size){
  let list=[],line='',width=0,start=0,at=0;
@@ -28,7 +53,7 @@ function editor(field,value,x,y,w,h,size=15,readonly=false){
  if(!value.text&&field==='prompt')draw('What do you want to do?  /help',x+10,y+size+7,size,C.muted);
 }
 function update(s){state=s;}
-api.onFrame(()=>{
+api.onFrame(({time})=>{
  if(!state.scale)return;const w=api.width/state.scale,h=api.height/state.scale,top=state.canvasHeight/state.scale;
  text.begin(api.width,api.height);hits=[];editHits=[];
  if(state.inspector){
@@ -46,16 +71,21 @@ api.onFrame(()=>{
   const preview=state.speechPartial||label;
   draw(preview.slice(0,Math.max(10,Math.floor((w-32)/8))),16,y+17,13,C.accent);y+=26;
  }
- const inputHeight=h-y-12,actions=state.busy?340:262;
+ const inputHeight=h-y-12,actions=state.busy?364:262;
  editor('prompt',state.prompt,12,y,w-actions-28,inputHeight,16);
  const fastX=w-actions+2,fastY=y+5;
  // A tickbox, with the complete label as its click target.
  box(fastX+3,fastY+7,16,16,C.line);box(fastX+5,fastY+9,12,12,C.bg);
- if(state.fastMode)draw('✓',fastX+4,fastY+21,16,C.accent);
+ if(state.fastMode)icon('tick',fastX+3,fastY+7);
  draw('Fast',fastX+26,fastY+21,14,C.accent);
  hits.push({x:fastX,y:fastY,w:70,h:30,action:'toggle-fast'});
- button(state.speechStatus==='finishing'?'Wait':state.speechStatus?'End':'Record',fastX+74,fastY,78,'toggle-voice',!!state.speechStatus);
- if(state.busy){button('Stop',w-170,y+5,68,'stop');}
+ if(state.speechStatus)button(state.speechStatus==='finishing'?'Wait':'End',fastX+74,fastY,78,'toggle-voice',true);
+ else{
+  box(fastX+74,fastY,78,30,C.panel);icon('microphone',fastX+80,fastY+4);
+  draw('Record',fastX+101,fastY+20,12,C.accent);
+  hits.push({x:fastX+74,y:fastY,w:78,h:30,action:'toggle-voice'});
+ }
+ if(state.busy){spinner(w-194,y+11,time);button('Stop',w-170,y+5,68,'stop');}
  button(state.busy?'Steer':'Submit',w-94,y+5,80,'submit');
  text.render();
 });

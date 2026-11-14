@@ -616,11 +616,15 @@ impl App {
         }
         let state = json!({"scale":scale,"canvasHeight":canvas_height,"replyHeight":reply*scale,"prompt":editor(&self.prompt),"response":editor(&self.response),"source":editor(&self.source),"path":editor(&self.source_path),"focus":self.focus.name(),"inspector":self.inspector,"busy":self.busy,"fastMode":self.fast_mode,"speechStatus":self.speech_status,"speechPartial":self.speech_partial,"connected":self.connected,"error":self.error,"logs":self.logs,"caret":((time*2.) as u64).is_multiple_of(2)});
         let key = state.to_string();
-        if key != self.state_key || self.host_dirty {
+        let host_changed = key != self.state_key || self.host_dirty;
+        if host_changed {
             self.host.eval(&format!("host.update({key})"), 1000)?;
-            self.host.frame(time)?;
             self.state_key = key;
             self.host_dirty = false;
+        }
+        // Keep the activity spinner moving even when no new response text arrives.
+        if host_changed || self.busy {
+            self.host.frame(time)?;
         }
         Ok(self.host.target())
     }
@@ -648,7 +652,7 @@ mod tests {
         for (busy, enabled) in [(false, true), (true, false)] {
             app.busy = busy;
             app.update(960, 640, 1.25, 0.).unwrap();
-            let actions = if busy { 340. } else { 262. };
+            let actions = if busy { 364. } else { 262. };
             app.input(
                 json!({"type":"pointerdown","button":0,
                 "x":960. - (actions - 12.) * 1.25,
@@ -658,8 +662,26 @@ mod tests {
             app.update(960, 640, 1.25, 0.).unwrap();
             assert_eq!(app.fast_mode, enabled);
             assert!(app.state_key.contains(&format!("\"fastMode\":{enabled}")));
+            if enabled {
+                if let Some(path) = std::env::var_os("FIELD_CONTROLS_PREVIEW") {
+                    std::fs::write(path, app.host.snapshot().unwrap()).unwrap();
+                }
+            }
         }
+        // Same caret phase and state: only the busy spinner should animate.
+        app.busy = true;
+        app.update(960, 640, 1.25, 0.1).unwrap();
+        let first = app.host.snapshot().unwrap();
+        if let Some(path) = std::env::var_os("FIELD_BUSY_PREVIEW") {
+            std::fs::write(path, &first).unwrap();
+        }
+        app.update(960, 640, 1.25, 0.2).unwrap();
+        assert_ne!(first, app.host.snapshot().unwrap());
         app.busy = false;
+        app.update(960, 640, 1.25, 0.1).unwrap();
+        let first = app.host.snapshot().unwrap();
+        app.update(960, 640, 1.25, 0.2).unwrap();
+        assert_eq!(first, app.host.snapshot().unwrap());
         assert!(app.error.is_empty(), "{}", app.error);
         // Live hypotheses never duplicate or submit draft text; stale sessions are ignored.
         app.speech_session = 7;
