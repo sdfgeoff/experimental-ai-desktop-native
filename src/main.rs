@@ -7,6 +7,9 @@ mod speech;
 use anyhow::{Context, Result};
 
 fn main() -> Result<()> {
+    if field_native::renderer_process::is_worker() {
+        return field_native::renderer_process::run_worker();
+    }
     let workspace = config::workspace_from_args(std::env::args_os().skip(1))?;
     std::env::set_current_dir(&workspace)
         .with_context(|| format!("Cannot enter workspace {}", workspace.display()))?;

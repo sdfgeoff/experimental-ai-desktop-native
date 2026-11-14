@@ -77,7 +77,8 @@ impl Target {
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
         });
         let view = texture.create_view(&Default::default());
@@ -94,7 +95,7 @@ enum Resource {
     Texture(wgpu::Texture),
     View(wgpu::TextureView),
     Sampler(wgpu::Sampler),
-    Shader(wgpu::ShaderModule),
+    Shader(wgpu::ShaderModule, String),
     Render(wgpu::RenderPipeline),
     Compute(wgpu::ComputePipeline),
     Layout(wgpu::BindGroupLayout),
@@ -208,7 +209,18 @@ impl Gpu {
     getter!(texture, Texture, wgpu::Texture);
     getter!(view, View, wgpu::TextureView);
     getter!(sampler, Sampler, wgpu::Sampler);
-    getter!(shader, Shader, wgpu::ShaderModule);
+    fn shader(&self, id: u32) -> Result<&wgpu::ShaderModule> {
+        match self.resources.get(&id) {
+            Some(Resource::Shader(module, _)) => Ok(module),
+            _ => bail!("Invalid Shader handle: {id}"),
+        }
+    }
+    fn shader_source(&self, id: u32) -> Option<&str> {
+        match self.resources.get(&id) {
+            Some(Resource::Shader(_, code)) => Some(code),
+            _ => None,
+        }
+    }
     getter!(render, Render, wgpu::RenderPipeline);
     getter!(compute, Compute, wgpu::ComputePipeline);
     getter!(layout, Layout, wgpu::BindGroupLayout);
@@ -324,19 +336,24 @@ impl Gpu {
                 Ok(self.insert(Resource::Sampler(value)))
             }
             "shader" => {
+                crate::renderer_process::trace_gpu("shader", d);
                 let value = self
                     .device
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: None,
                         source: wgpu::ShaderSource::Wgsl(text(d, "code", "").into()),
                     });
-                Ok(self.insert(Resource::Shader(value)))
+                Ok(self.insert(Resource::Shader(value, text(d, "code", "").into())))
             }
             "renderPipeline" => {
                 let vertex = &d["vertex"];
                 let fragment = &d["fragment"];
                 let shader = self.shader(id(&vertex["module"])?)?;
                 let fragment_shader = self.shader(id(&fragment["module"])?)?;
+                crate::renderer_process::trace_gpu(
+                    "renderPipeline",
+                    &json!({"descriptor":d,"vertexSource":self.shader_source(id(&vertex["module"])?) ,"fragmentSource":self.shader_source(id(&fragment["module"])?) }),
+                );
                 let buffer_descs = vertex["buffers"].as_array().cloned().unwrap_or_default();
                 let attributes: Vec<Vec<wgpu::VertexAttribute>> = buffer_descs
                     .iter()
@@ -434,6 +451,10 @@ impl Gpu {
                 Ok(self.insert(Resource::Render(value)))
             }
             "computePipeline" => {
+                crate::renderer_process::trace_gpu(
+                    "computePipeline",
+                    &json!({"descriptor":d,"source":self.shader_source(id(&d["compute"]["module"])?) }),
+                );
                 let value = self
                     .device
                     .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -734,7 +755,7 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         read_mapped(&self.device, &staging)
     }
-    pub fn snapshot(&self) -> Result<Vec<u8>> {
+    pub fn read_pixels(&self) -> Result<Vec<u8>> {
         let row = (self.target.width * 4).next_multiple_of(256);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -762,12 +783,17 @@ impl Gpu {
         );
         self.queue.submit([encoder.finish()]);
         let raw = read_mapped(&self.device, &buffer)?;
-        let pixels = raw
-            .chunks(row as usize)
-            .flat_map(|r| r[..(self.target.width * 4) as usize].iter().copied())
-            .collect();
-        let image = image::RgbaImage::from_raw(self.target.width, self.target.height, pixels)
-            .context("Invalid readback dimensions")?;
+        let width_bytes = (self.target.width * 4) as usize;
+        let mut pixels = Vec::with_capacity(width_bytes * self.target.height as usize);
+        for source_row in raw.chunks(row as usize) {
+            pixels.extend_from_slice(&source_row[..width_bytes]);
+        }
+        Ok(pixels)
+    }
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        let image =
+            image::RgbaImage::from_raw(self.target.width, self.target.height, self.read_pixels()?)
+                .context("Invalid readback dimensions")?;
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png)?;
         Ok(png.into_inner())

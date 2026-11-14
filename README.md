@@ -138,18 +138,24 @@ Contract tests validate representative inputs against both the generated JSON Sc
 ```text
 winit window + event-flux host ──channels── Codex actor ──stdio JSONL── codex app-server
           │                                  │
-          └────────channels───────── QuickJS worker
+          └──── supervisor / IPC ─── renderer subprocess
                                             │
-                                      native GPU registry
+                                  QuickJS + native GPU registry
                                             │
-                                     wgpu offscreen texture
+                                    completed RGBA frames
                                             │
-                              wgpu composites canvas and host textures
+                              host GPU texture + native compositor
 ```
+
+Agent-authored JavaScript and its GPU driver calls run in a supervised child process of the same executable. There is no separately installed helper or dependency on a source checkout. A renderer `SIGSEGV`, abort, or unexpected exit leaves the native window and last received canvas intact. Native frame requests have a bounded wait, and frames are not queued behind pending tools.
+
+The supervisor records the exit status, active tool/script request, and last shader/pipeline operation in `.local/crashes/renderer-*.json`, including WGSL source. It records the error in the virtual console and returns it to any active tool call. The normal console-error notification prompts an idle agent to inspect the report and repair the script. `read_console` and `get_runtime` remain available when the child is stopped; `get_runtime` includes `workerPid` while running. A new `install_renderer` starts a fresh child using a safe default rather than replaying the crashed renderer automatically. Console history survives the restart.
+
+Completed frames currently cross the process boundary through CPU readback and upload to the host texture; this costs bandwidth on large/high-DPI canvases. Surface VSync still drives animation. The fixed native host's trusted GPU code remains in the window process. Low-level `Engine` callers and the developer `render` utility run in-process; the interactive application's agent renderer always uses the supervisor.
 
 The UI and agent connection remain responsive while JavaScript runs. A candidate renderer gets a fresh JS context, GPU registry, and canvas. Setup and its first frame must succeed before it replaces the active renderer. Filesystem/network side effects are ordinary native operations and are not rolled back if candidate setup fails.
 
-QuickJS has a 256 MiB JS heap limit, 1 MiB stack limit, five-second setup/evaluation budget, and 200 ms frame budget. A failing frame pauses rendering; a failing input handler pauses local callbacks. Both leave the prompt available; `/resume` enables both again. These are recovery mechanisms for script errors, not a security sandbox. Native I/O may take longer than the JS deadline; a hung graphics driver or hostile GPU workload is outside the JS interrupt mechanism.
+QuickJS has a 256 MiB JS heap limit, 1 MiB stack limit, five-second setup/evaluation budget, and 200 ms frame budget. A failing frame pauses rendering; a failing input handler pauses local callbacks. Both leave the prompt available; `/resume` enables both again. These are recovery mechanisms for script errors, not a security sandbox. Native I/O may take longer than the JS deadline. The supervisor terminates renderer operations that exceed 60 seconds; native driver failures do not rely on JavaScript interruption.
 
 ## Checks
 

@@ -79,7 +79,7 @@ impl Output {
         }
         let _ = self.notice.send(notice);
     }
-    fn log(&self, level: &str, message: &str) {
+    pub(crate) fn log(&self, level: &str, message: &str) {
         self.console.lock().unwrap().record(level, message);
         let notice = if level == "error" {
             Notice::Error(message.into())
@@ -103,10 +103,12 @@ pub struct Request {
     pub command: Command,
     pub reply: Sender<Value>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Tool { name: String, args: Value },
     Host(HostCommand),
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum HostCommand {
     Event(Value),
     /// Render once for an acquired display surface, acknowledging GPU submission.
@@ -117,10 +119,14 @@ pub enum HostCommand {
 }
 impl Client {
     pub fn frame(&self) -> Result<()> {
-        let answer = self
+        let answer = match self
             .host(HostCommand::Frame)
-            .recv()
-            .context("Renderer worker disconnected before rendering the surface frame")?;
+            .recv_timeout(Duration::from_millis(50))
+        {
+            Ok(answer) => answer,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(()), // Keep the previous canvas; never stall native controls on GPU work.
+            Err(error) => return Err(error).context("Renderer supervisor disconnected"),
+        };
         if answer["ok"] != true {
             anyhow::bail!("Surface frame: {}", answer["error"]);
         }
@@ -469,12 +475,12 @@ pub fn spawn_for_surface(
     queue: wgpu::Queue,
     notice: Sender<Notice>,
 ) -> Client {
-    spawn_with_clock(
+    crate::renderer_process::spawn(
         device,
         queue,
         notice,
-        PathBuf::from(".local/renderer.json"),
-        true,
+        std::env::current_exe().expect("Current executable"),
+        std::env::current_dir().expect("Workspace directory"),
     )
 }
 fn spawn_with_session(
@@ -485,7 +491,7 @@ fn spawn_with_session(
 ) -> Client {
     spawn_with_clock(device, queue, notice, session, false)
 }
-fn spawn_with_clock(
+pub(crate) fn spawn_with_clock(
     device: wgpu::Device,
     queue: wgpu::Queue,
     notice: Sender<Notice>,
@@ -502,7 +508,12 @@ fn spawn_with_clock(
                 notice.clone(),
             )
         };
-        let engine = match Script::restore(&session).and_then(|script| create(&script)) {
+        let saved = if crate::renderer_process::skip_saved_renderer() {
+            builtin_path("dots").and_then(Script::read)
+        } else {
+            Script::restore(&session)
+        };
+        let engine = match saved.and_then(|script| create(&script)) {
             Ok(engine) => engine,
             Err(error) => {
                 notice.send(Notice::Error(format!("Saved renderer: {error}")));

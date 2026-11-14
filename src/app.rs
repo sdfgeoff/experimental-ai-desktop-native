@@ -75,7 +75,12 @@ pub struct App {
 impl App {
     pub fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32) -> Result<Self> {
         let (tx, notices) = crossbeam_channel::unbounded();
+        #[cfg(not(test))]
         let runtime = runtime::spawn_for_surface(device.clone(), queue.clone(), tx);
+        // Host-only unit tests run inside Rust's test harness, not the worker-capable
+        // application executable. The process boundary is covered by integration tests.
+        #[cfg(test)]
+        let runtime = runtime::spawn(device.clone(), queue.clone(), tx);
         let (tx, agent_events) = crossbeam_channel::unbounded();
         let agent = agent::spawn(runtime.clone(), tx);
         let (tx, host_notices) = crossbeam_channel::unbounded();
